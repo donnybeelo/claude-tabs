@@ -136,8 +136,12 @@ impl App {
         }
     }
 
-    fn new_tab(&mut self) {
-        let cwd = self.tabs.get(self.active).map(|t| t.cwd.clone()).unwrap_or_else(store::home);
+    fn new_tab(&mut self, copy_cwd: bool) {
+        let cwd = if copy_cwd {
+            self.tabs.get(self.active).map(|t| t.cwd.clone()).unwrap_or_else(store::home)
+        } else {
+            store::home()
+        };
         let index = self.add_tab(new_session_id(), cwd, "Claude Code".into());
         self.tabs[index].fx = Fx::opening();
         self.activate(index);
@@ -267,7 +271,7 @@ impl App {
         }
         let count = self.tabs.len();
         match key.code {
-            KeyCode::Char('t') if ctrl => return self.new_tab(),
+            KeyCode::Char('t') if ctrl => return self.new_tab(false),
             KeyCode::Char('t' | 'T') if ctrl_shift => return self.restore_tab(),
             KeyCode::Char('w') if ctrl => return self.close_tab(self.active),
             KeyCode::PageDown if ctrl => return self.activate((self.active + 1) % count),
@@ -317,7 +321,7 @@ impl App {
                 (MouseEventKind::Down(MouseButton::Middle), Some(Target::Tab(i) | Target::Close(i))) => {
                     self.close_tab(*i)
                 },
-                (MouseEventKind::Down(MouseButton::Left), Some(Target::New)) => self.new_tab(),
+                (MouseEventKind::Down(MouseButton::Left), Some(Target::New)) => self.new_tab(false),
                 (MouseEventKind::ScrollDown, _) => self.activate((self.active + 1) % count),
                 (MouseEventKind::ScrollUp, _) => self.activate((self.active + count - 1) % count),
                 _ => {},
@@ -507,7 +511,7 @@ impl App {
         match event {
             AppEvent::Input(event) => self.handle_input(event),
             AppEvent::Term(id, event) => self.handle_term(id, event),
-            AppEvent::NewTab => self.new_tab(),
+            AppEvent::NewTab => self.new_tab(true),
             AppEvent::ColorScheme(light) => self.set_color_scheme(light),
             AppEvent::InputClosed => {
                 self.sync_sessions();
@@ -566,7 +570,7 @@ fn main() {
         app.tabs[index].fx = Fx::opening_at(start + Duration::from_millis(60 * index as u64));
     }
     if app.tabs.is_empty() {
-        app.new_tab();
+        app.new_tab(false);
     } else {
         app.activate(saved.active);
     }
