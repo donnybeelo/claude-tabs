@@ -3,10 +3,12 @@ set -eu
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    Linux-aarch64 | Linux-arm64) target=aarch64-unknown-linux-gnu ;;
     Darwin-arm64) target=aarch64-apple-darwin ;;
     *)
         echo "No prebuilt claude-tabs for $(uname -s) $(uname -m)." >&2
-        echo "Build it from source: cargo install --git https://github.com/donnybeelo/claude-tabs" >&2
+        echo "Build it from source with Rust 1.88 or newer (https://rustup.rs):" >&2
+        echo "    cargo install --git https://github.com/donnybeelo/claude-tabs" >&2
         exit 1
         ;;
 esac
