@@ -557,6 +557,7 @@ fn build(application: &adw::Application) {
 }
 
 fn main() -> glib::ExitCode {
+    claude_tabs::surface::add_user_paths();
     claude_tabs::surface::install_png_decoder();
     let application = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
     application.connect_activate(build);

@@ -498,7 +498,48 @@ impl App {
     }
 }
 
+fn launch_gui() -> ! {
+    let dir = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok().and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()));
+    let binary = if cfg!(target_os = "macos") { "claude-tabs-mac" } else { "claude-tabs-gnome" };
+    let app = "Applications/Claude Tabs.app";
+    let mut candidates = vec![(dir.map(|dir| dir.join(binary)), false)];
+    if cfg!(target_os = "macos") {
+        candidates.push((Some(store::home().join(app)), true));
+        candidates.push((Some(std::path::Path::new("/").join(app)), true));
+    }
+    let Some((path, bundle)) = candidates.into_iter().find_map(|(path, bundle)| path.filter(|p| p.exists()).map(|p| (p, bundle))) else {
+        eprintln!("The claude-tabs GUI isn't installed. Rerun the installer to get it.");
+        std::process::exit(1);
+    };
+    let mut command = if bundle {
+        let mut open = std::process::Command::new("open");
+        open.arg(path);
+        open
+    } else {
+        std::process::Command::new(path)
+    };
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match command.spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("Couldn't start the GUI: {error}");
+            std::process::exit(1);
+        },
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--gui") {
+        launch_gui();
+    }
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     platform::enable_vt();
     let _ = crossterm::terminal::enable_raw_mode();

@@ -505,6 +505,7 @@ fn is_dark(app: &NSApplication) -> bool {
 
 fn main() {
     let mtm = MainThreadMarker::new().expect("runs on the main thread");
+    claude_tabs::surface::add_user_paths();
     claude_tabs::surface::install_png_decoder();
     let (tx, rx) = mpsc::channel();
     platform::watch_hangup(tx.clone());

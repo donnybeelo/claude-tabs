@@ -559,3 +559,16 @@ impl DecodePng for Png {
 pub fn install_png_decoder() {
     let _ = graphics::set_png_decoder(Some(Box::new(Png)));
 }
+
+pub fn add_user_paths() {
+    let home = crate::store::home();
+    let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for extra in [home.join(".local/bin"), home.join(".claude/local"), "/opt/homebrew/bin".into(), "/usr/local/bin".into()] {
+        if !paths.contains(&extra) {
+            paths.push(extra);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        unsafe { std::env::set_var("PATH", joined) };
+    }
+}

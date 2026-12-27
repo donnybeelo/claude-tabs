@@ -35,6 +35,8 @@ irm https://raw.githubusercontent.com/donnybeelo/claude-tabs/main/install.ps1 | 
 
 Both install `claude-tabs` for your user, and update it when ran again.
 
+On Linux and macOS you also get a windowed version. Start it with `claude-tabs --gui`, or open Claude Tabs from your apps. On Linux it needs GTK 4 and libadwaita, which GNOME already has.
+
 ## How it works
 
 - Each tab runs Claude inside an embedded terminal emulator (`alacritty_terminal`). The tab bar is drawn on the top row, and only cells that changed are redrawn.
