@@ -2,6 +2,7 @@ pub mod fx;
 pub mod keys;
 pub mod platform;
 pub mod store;
+pub mod surface;
 pub mod tab;
 
 pub enum AppEvent {
