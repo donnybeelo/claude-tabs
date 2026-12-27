@@ -99,10 +99,6 @@ mod imp {
         });
     }
 
-    pub fn process_alive(pid: u32) -> bool {
-        unsafe { libc::kill(pid as i32, 0) == 0 }
-    }
-
     pub fn enable_vt() {}
 }
 
@@ -112,7 +108,7 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
     use windows_sys::Win32::System::Console::{
@@ -125,7 +121,6 @@ mod imp {
         RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_NOTIFY,
         REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_DWORD,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
     static SENDER: OnceLock<Mutex<Sender<AppEvent>>> = OnceLock::new();
 
@@ -165,18 +160,6 @@ mod imp {
                 }
             }
         });
-    }
-
-    pub fn process_alive(pid: u32) -> bool {
-        unsafe {
-            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if process.is_null() {
-                return false;
-            }
-            let alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-            CloseHandle(process);
-            alive
-        }
     }
 
     const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";

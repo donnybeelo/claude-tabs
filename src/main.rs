@@ -1,17 +1,11 @@
-mod fx;
-mod keys;
-mod platform;
 mod render;
-mod store;
-mod tab;
 
-use alacritty_terminal::event::{Event as TermEvent, WindowSize};
-use alacritty_terminal::grid::Scroll;
-use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::{NamedColor, Rgb};
+use claude_tabs::{fx, keys, platform, store, tab, AppEvent};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind,
 };
+use libghostty_vt::terminal::{Mode, ScrollViewport};
+use libghostty_vt::Terminal;
 use std::io::Write;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -20,17 +14,6 @@ use fx::Fx;
 use render::{Region, Screen, Target};
 use store::{SavedTab, SavedWindow, Store};
 use tab::{new_session_id, Size, Tab};
-
-pub enum AppEvent {
-    Input(Event),
-    InputClosed,
-    NewTab,
-    Term(u64, TermEvent),
-    ColorScheme(bool),
-}
-
-const FOREGROUND: usize = NamedColor::Foreground as usize;
-const BACKGROUND: usize = NamedColor::Background as usize;
 
 const SETUP: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[>15u";
 const TEARDOWN: &[u8] = b"\x1b[<u\x1b[?1004l\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[0m\x1b[?25h\x1b[?1049l";
@@ -77,7 +60,7 @@ struct App {
 
 impl App {
     fn content_size(cols: u16, rows: u16) -> Size {
-        Size { cols: cols.max(2), rows: rows.saturating_sub(1).max(1) }
+        Size { cols: cols.max(2), rows: rows.saturating_sub(1).max(1), cell_width: 1, cell_height: 1 }
     }
 
     fn add_tab(&mut self, session: String, cwd: std::path::PathBuf, title: String) -> usize {
@@ -155,11 +138,11 @@ impl App {
         let mut tab = self.tabs.remove(index);
         tab.sync_session();
         tab.kill();
-        let pid = tab.running.as_ref().map(|r| r.pid);
+        let mut child = tab.running.take().map(|r| r.child);
         let session = tab.session.clone();
         self.cleanups.push(std::thread::spawn(move || {
             for _ in 0..100 {
-                if pid.is_none_or(|pid| !platform::process_alive(pid)) {
+                if child.as_mut().is_none_or(|c| !matches!(c.try_wait(), Ok(None))) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -223,9 +206,8 @@ impl App {
         }
     }
 
-    fn active_mode(&self) -> Option<TermMode> {
-        let running = self.tabs.get(self.active)?.running.as_ref()?;
-        Some(*running.term.lock().mode())
+    fn active_term(&self) -> Option<&Terminal<'static, 'static>> {
+        Some(&self.tabs.get(self.active)?.running.as_ref()?.term)
     }
 
     fn write_active(&self, bytes: Vec<u8>) {
@@ -234,11 +216,11 @@ impl App {
         }
     }
 
-    fn scroll_active(&mut self, scroll: Scroll) {
-        if let Some(running) = self.tabs.get(self.active).and_then(|t| t.running.as_ref()) {
-            let mut term = running.term.lock();
-            if term.grid().display_offset() != 0 || !matches!(scroll, Scroll::Bottom) {
-                term.scroll_display(scroll);
+    fn scroll_active(&mut self, scroll: ScrollViewport) {
+        if let Some(running) = self.tabs.get_mut(self.active).and_then(|t| t.running.as_mut()) {
+            let at_bottom = running.term.scrollbar().is_ok_and(|s| s.offset + s.len >= s.total);
+            if !at_bottom || !matches!(scroll, ScrollViewport::Bottom) {
+                running.term.scroll_viewport(scroll);
                 self.dirty = true;
             }
         }
@@ -253,13 +235,16 @@ impl App {
             }
             return;
         }
-        if key.kind == KeyEventKind::Release {
-            return;
-        }
         if let KeyCode::Char(c) = key.code {
             if c.is_uppercase() && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
                 key.modifiers |= KeyModifiers::SHIFT;
             }
+        }
+        if key.kind == KeyEventKind::Release {
+            if let Some(bytes) = self.active_term().and_then(|term| keys::encode_key(&key, term)) {
+                self.write_active(bytes);
+            }
+            return;
         }
         let m = key.modifiers;
         let ctrl = m == KeyModifiers::CONTROL;
@@ -280,11 +265,8 @@ impl App {
             KeyCode::Char(c @ '1'..='8') if ctrl => return self.activate(c as usize - '1' as usize),
             _ => {},
         }
-        let Some(mode) = self.active_mode() else {
-            return;
-        };
-        if let Some(bytes) = keys::encode_key(&key, mode) {
-            self.scroll_active(Scroll::Bottom);
+        if let Some(bytes) = self.active_term().and_then(|term| keys::encode_key(&key, term)) {
+            self.scroll_active(ScrollViewport::Bottom);
             self.write_active(bytes);
         }
     }
@@ -328,16 +310,16 @@ impl App {
             }
             return;
         }
-        let Some(mode) = self.active_mode() else {
+        let Some(term) = self.active_term() else {
             return;
         };
-        if let Some(bytes) = keys::encode_mouse(&mouse, mode, mouse.row - 1) {
+        if let Some(bytes) = keys::encode_mouse(&mouse, term, mouse.row - 1) {
             self.write_active(bytes);
             return;
         }
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_active(Scroll::Delta(3)),
-            MouseEventKind::ScrollDown => self.scroll_active(Scroll::Delta(-3)),
+            MouseEventKind::ScrollUp => self.scroll_active(ScrollViewport::Delta(-3)),
+            MouseEventKind::ScrollDown => self.scroll_active(ScrollViewport::Delta(3)),
             _ => {},
         }
     }
@@ -379,18 +361,14 @@ impl App {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
-                let Some(mode) = self.active_mode() else {
+                let Some(term) = self.active_term() else {
                     return;
                 };
-                let bytes = if mode.contains(TermMode::BRACKETED_PASTE) {
-                    format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
-                } else {
-                    text.replace("\r\n", "\r").replace('\n', "\r")
-                };
-                self.write_active(bytes.into_bytes());
+                let bytes = keys::encode_paste(term, &text);
+                self.write_active(bytes);
             },
             Event::FocusGained | Event::FocusLost => {
-                if self.active_mode().is_some_and(|m| m.contains(TermMode::FOCUS_IN_OUT)) {
+                if self.active_term().is_some_and(|term| term.mode(Mode::FOCUS_EVENT).unwrap_or(false)) {
                     let code = if matches!(event, Event::FocusGained) { "\x1b[I" } else { "\x1b[O" };
                     self.write_active(code.into());
                 }
@@ -398,7 +376,7 @@ impl App {
             Event::Resize(cols, rows) => {
                 self.size = Self::content_size(cols, rows);
                 self.screen = Screen::new(cols, rows);
-                for tab in &self.tabs {
+                for tab in &mut self.tabs {
                     tab.resize(self.size);
                 }
                 self.dirty = true;
@@ -406,46 +384,25 @@ impl App {
         }
     }
 
-    fn handle_term(&mut self, id: u64, event: TermEvent) {
+    fn handle_output(&mut self, id: u64, bytes: Vec<u8>) {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        match event {
-            TermEvent::Wakeup => self.dirty |= index == self.active,
-            TermEvent::Title(title) => {
-                self.tabs[index].title = title;
-                self.tabs[index].sync_session();
-                self.dirty = true;
-                self.save();
-            },
-            TermEvent::ResetTitle => {
-                self.tabs[index].title = "Claude Code".into();
-                self.dirty = true;
-            },
-            TermEvent::PtyWrite(text) => self.tabs[index].write(text.into_bytes()),
-            TermEvent::TextAreaSizeRequest(format) => {
-                let size = WindowSize { num_lines: self.size.rows, num_cols: self.size.cols, cell_width: 1, cell_height: 1 };
-                self.tabs[index].write(format(size).into_bytes());
-            },
-            TermEvent::ClipboardStore(_, text) => {
-                let mut out = std::io::stdout();
-                let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
-                let _ = out.flush();
-            },
-            TermEvent::Bell => {
-                let _ = std::io::stdout().write_all(b"\x07");
-            },
-            TermEvent::ChildExit(_) => self.close_tab(index),
-            TermEvent::ColorRequest(slot @ (FOREGROUND | BACKGROUND), format) => {
-                let (fg, bg) = if self.light {
-                    (Rgb { r: 0x22, g: 0x22, b: 0x26 }, Rgb { r: 0xfa, g: 0xfa, b: 0xfb })
-                } else {
-                    (Rgb { r: 0xd8, g: 0xd8, b: 0xd8 }, Rgb { r: 0x18, g: 0x18, b: 0x18 })
-                };
-                self.tabs[index].write(format(if slot == BACKGROUND { bg } else { fg }).into_bytes());
-            },
-            _ => {},
+        if let Some(running) = &mut self.tabs[index].running {
+            running.term.vt_write(&bytes);
         }
+        self.dirty |= index == self.active;
+    }
+
+    fn handle_title(&mut self, id: u64, title: String) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        tab.title = if title.is_empty() { "Claude Code".into() } else { title };
+        tab.sync_session();
+        self.dirty = true;
+        self.save();
     }
 
     fn set_color_scheme(&mut self, light: bool) {
@@ -456,7 +413,8 @@ impl App {
         self.screen.light = light;
         self.dirty = true;
         let push = if light { "\x1b[?997;2n" } else { "\x1b[?997;1n" };
-        for tab in &self.tabs {
+        for tab in &mut self.tabs {
+            tab.set_light(light);
             tab.write(push.as_bytes().to_vec());
         }
     }
@@ -466,9 +424,10 @@ impl App {
         let mut items: Vec<(&str, &mut Fx)> = self.tabs.iter_mut().map(|t| (t.title.as_str(), &mut t.fx)).collect();
         (self.regions, self.animating) = self.screen.draw_tabbar(&mut items, self.active, self.hover, Instant::now());
         drop(items);
-        let cursor = match self.tabs.get(self.active).and_then(|t| t.running.as_ref()) {
-            Some(running) => self.screen.draw_term(&running.term.lock()),
-            None if self.tabs.is_empty() => {
+        let empty = self.tabs.is_empty();
+        let cursor = match self.tabs.get_mut(self.active).and_then(|t| t.running.as_mut()) {
+            Some(running) => self.screen.draw_term(running),
+            None if empty => {
                 self.screen.draw_message("");
                 None
             },
@@ -510,12 +469,26 @@ impl App {
     fn dispatch(&mut self, event: AppEvent) {
         match event {
             AppEvent::Input(event) => self.handle_input(event),
-            AppEvent::Term(id, event) => self.handle_term(id, event),
+            AppEvent::Output(id, bytes) => self.handle_output(id, bytes),
+            AppEvent::Title(id, title) => self.handle_title(id, title),
+            AppEvent::Exited(id) => {
+                if let Some(index) = self.tabs.iter().position(|t| t.id == id) {
+                    self.close_tab(index);
+                }
+            },
+            AppEvent::Bell => {
+                let _ = std::io::stdout().write_all(b"\x07");
+            },
+            AppEvent::Clipboard(text) => {
+                let mut out = std::io::stdout();
+                let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
+                let _ = out.flush();
+            },
             AppEvent::NewTab => self.new_tab(true),
             AppEvent::ColorScheme(light) => self.set_color_scheme(light),
             AppEvent::InputClosed => {
                 self.sync_sessions();
-                for tab in &self.tabs {
+                for tab in &mut self.tabs {
                     tab.kill();
                 }
                 self.store.touch();

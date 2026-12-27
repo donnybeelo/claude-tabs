@@ -1,13 +1,15 @@
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::vte::ansi::{Color, CursorShape};
+use libghostty_vt::render::CellIteration;
+use libghostty_vt::screen::{CellContentTag, CellWide};
+use libghostty_vt::style::{StyleColor, Underline};
+use libghostty_vt::terminal::{Point, PointCoordinate};
+use libghostty_vt::Terminal;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::fx::{Fx, MARQUEE_DELAY, MARQUEE_STEP, WIDTH_SPRING_FREQUENCY};
+use crate::tab::Running;
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Col {
@@ -81,16 +83,65 @@ fn blank() -> Cell {
     Cell { ch: ' ', ..Default::default() }
 }
 
-fn convert_color(color: Color) -> Col {
+fn convert_color(color: StyleColor) -> Col {
     match color {
-        Color::Spec(rgb) => Col::Rgb(rgb.r, rgb.g, rgb.b),
-        Color::Indexed(i) => Col::Idx(i),
-        Color::Named(named) => match named as usize {
-            n @ 0..=15 => Col::Idx(n as u8),
-            n @ 259..=266 => Col::Idx((n - 259) as u8),
-            _ => Col::Default,
+        StyleColor::None => Col::Default,
+        StyleColor::Palette(i) => Col::Idx(i.0),
+        StyleColor::Rgb(c) => Col::Rgb(c.r, c.g, c.b),
+    }
+}
+
+fn convert_cell(term: &Terminal, cell: &CellIteration, x: u16, y: u16) -> Option<Cell> {
+    let raw = cell.raw_cell().ok()?;
+    let mut out = blank();
+    match raw.content_tag().ok()? {
+        CellContentTag::BgColorPalette => out.bg = Col::Idx(raw.bg_color_palette().ok()?.0),
+        CellContentTag::BgColorRgb => {
+            let c = raw.bg_color_rgb().ok()?;
+            out.bg = Col::Rgb(c.r, c.g, c.b);
+        },
+        _ => {
+            let chars = cell.graphemes().ok()?;
+            if let Some((&first, rest)) = chars.split_first() {
+                out.ch = first;
+                out.extra = (!rest.is_empty()).then(|| rest.into());
+            }
         },
     }
+    if cell.has_styling().ok()? {
+        let style = cell.style().ok()?;
+        out.fg = convert_color(style.fg_color);
+        if style.bg_color != StyleColor::None {
+            out.bg = convert_color(style.bg_color);
+        }
+        for (on, bit) in [
+            (style.bold, BOLD),
+            (style.faint, DIM),
+            (style.italic, ITALIC),
+            (matches!(style.underline, Underline::Single | Underline::Dotted | Underline::Dashed), UNDERLINE),
+            (style.underline == Underline::Double, DOUBLE_UNDERLINE),
+            (style.underline == Underline::Curly, CURLY_UNDERLINE),
+            (style.inverse, INVERSE),
+            (style.invisible, HIDDEN),
+            (style.strikethrough, STRIKE),
+        ] {
+            if on {
+                out.attrs |= bit;
+            }
+        }
+    }
+    match raw.wide().ok()? {
+        CellWide::Wide => out.attrs |= WIDE,
+        CellWide::SpacerTail | CellWide::SpacerHead => out.attrs |= SPACER,
+        CellWide::Narrow => {},
+    }
+    if raw.has_hyperlink().ok()? {
+        let target = term.grid_ref(Point::Viewport(PointCoordinate { x, y: y as u32 })).ok()?;
+        let mut buf = vec![0; 4096];
+        let len = target.hyperlink_uri(&mut buf).ok()?;
+        out.link = std::str::from_utf8(&buf[..len]).ok().map(Arc::from);
+    }
+    Some(out)
 }
 
 fn push_color(out: &mut String, color: Col, base: u8) {
@@ -378,54 +429,37 @@ impl Screen {
     }
 
     /// Copies the visible part of a tab's terminal below the tab bar, returning where the cursor is
-    pub fn draw_term<T: EventListener>(&mut self, term: &Term<T>) -> Option<(u16, u16)> {
+    pub fn draw_term(&mut self, running: &mut Running) -> Option<(u16, u16)> {
         let cols = self.cols as usize;
+        let rows = self.rows as usize - 1;
         self.back[cols..].fill(blank());
-        let content = term.renderable_content();
-        let offset = content.display_offset as i32;
-        let rows = self.rows as i32 - 1;
-        for indexed in content.display_iter {
-            let y = indexed.point.line.0 + offset;
-            let x = indexed.point.column.0;
-            if y < 0 || y >= rows || x >= cols {
-                continue;
-            }
-            let cell = indexed.cell;
-            let f = cell.flags;
-            let mut attrs = 0;
-            for (flag, bit) in [
-                (Flags::BOLD, BOLD),
-                (Flags::DIM, DIM),
-                (Flags::ITALIC, ITALIC),
-                (Flags::UNDERLINE, UNDERLINE),
-                (Flags::DOUBLE_UNDERLINE, DOUBLE_UNDERLINE),
-                (Flags::UNDERCURL, CURLY_UNDERLINE),
-                (Flags::INVERSE, INVERSE),
-                (Flags::HIDDEN, HIDDEN),
-                (Flags::STRIKEOUT, STRIKE),
-                (Flags::WIDE_CHAR, WIDE),
-            ] {
-                if f.contains(flag) {
-                    attrs |= bit;
+        let Running { term, render, rows: row_iter, cells: cell_iter, .. } = running;
+        let snapshot = render.update(term).ok()?;
+        if let Ok(mut row_it) = row_iter.update(&snapshot) {
+            let mut y = 0;
+            while let Some(row) = row_it.next() {
+                if y >= rows {
+                    break;
                 }
+                if let Ok(mut cell_it) = cell_iter.update(row) {
+                    let mut x = 0;
+                    while let Some(cell) = cell_it.next() {
+                        if x < cols {
+                            if let Some(converted) = convert_cell(term, cell, x as u16, y as u16) {
+                                self.back[(y + 1) * cols + x] = converted;
+                            }
+                        }
+                        x += 1;
+                    }
+                }
+                y += 1;
             }
-            if f.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-                attrs |= SPACER;
-            }
-            self.back[(y as usize + 1) * cols + x] = Cell {
-                ch: cell.c,
-                extra: cell.zerowidth().map(Into::into),
-                fg: convert_color(cell.fg),
-                bg: convert_color(cell.bg),
-                attrs,
-                link: cell.hyperlink().map(|h| Arc::from(h.uri())),
-            };
         }
-        if content.cursor.shape == CursorShape::Hidden {
+        if !snapshot.cursor_visible().ok()? {
             return None;
         }
-        let y = content.cursor.point.line.0 + offset;
-        (y >= 0 && y < rows).then_some((content.cursor.point.column.0 as u16, y as u16 + 1))
+        let cursor = snapshot.cursor_viewport().ok()??;
+        ((cursor.y as usize) < rows).then_some((cursor.x, cursor.y + 1))
     }
 
     pub fn draw_message(&mut self, text: &str) {
