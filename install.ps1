@@ -3,7 +3,7 @@
 
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\claude-tabs'
     $exe = Join-Path $dir 'claude-tabs.exe'
-    $url = 'https://github.com/donnybeelo/claude-tabs/releases/latest/download/claude-tabs-x86_64-pc-windows-msvc.exe'
+    $url = 'https://github.com/donnybeelo/claude-tabs/releases/latest/download/claude-tabs-x86_64-pc-windows-gnu.exe'
 
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
