@@ -36,7 +36,7 @@ echo "Downloading claude-tabs..."
 install_binary claude-tabs
 
 case "$target" in
-    *linux*)
+    x86_64-unknown-linux-gnu)
         install_binary claude-tabs-gnome
         apps="$HOME/.local/share/applications"
         icons="$HOME/.local/share/icons/hicolor/scalable/apps"

@@ -38,12 +38,12 @@ jobs:
         with:
           version: 0.15.2
 
-      - if: runner.os == 'Linux'
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
 
       - run: cargo build --release --target ${{ matrix.target }}
 
-      - if: runner.os == 'Linux'
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo build --release --target ${{ matrix.target }} --features gnome --bin claude-tabs-gnome
 
       - if: runner.os == 'macOS'
@@ -55,7 +55,7 @@ jobs:
           mkdir dist
           release="target/${{ matrix.target }}/release"
           cp "$release/claude-tabs${{ matrix.ext }}" "dist/claude-tabs-${{ matrix.target }}${{ matrix.ext }}"
-          if [ "$RUNNER_OS" = Linux ]; then
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-gnu ]; then
             cp "$release/claude-tabs-gnome" "dist/claude-tabs-gnome-${{ matrix.target }}"
           fi
           if [ "$RUNNER_OS" = macOS ]; then
