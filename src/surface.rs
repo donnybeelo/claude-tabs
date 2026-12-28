@@ -367,7 +367,6 @@ impl Surface {
         let mut runs: Vec<Run> = Vec::new();
         let mut glyphs: Vec<(Rect, RgbColor)> = Vec::new();
         let scale = self.scale;
-        let snap = |v: f64| (v * scale).round() / scale;
         let mut under_cursor: Option<Run> = None;
         let mut text = String::new();
         if let Ok(mut row_it) = rows.update(&frame) {
@@ -404,9 +403,9 @@ impl Surface {
                     if let Some((parts, alpha)) = shape {
                         let color = mix(fg, bg.unwrap_or(colors.background), alpha);
                         for [x0, y0, x1, y1] in parts {
-                            let (left, right) = (snap(PAD + (x as f64 + x0) * cw), snap(PAD + (x as f64 + x1) * cw));
-                            let (top, bottom) = (snap(PAD + (y as f64 + y0) * ch), snap(PAD + (y as f64 + y1) * ch));
-                            let rect = Rect { x: left, y: top, w: right - left, h: bottom - top };
+                            let (left, top) = (PAD + (x as f64 + x0) * cw, PAD + (y as f64 + y0) * ch);
+                            let exact = Rect { x: left, y: top, w: (x1 - x0) * cw, h: (y1 - y0) * ch };
+                            let rect = snap_rect(exact, scale, (0.0, 0.0), (cw, ch));
                             match glyphs.last_mut() {
                                 Some((last, c)) if *c == color && last.y == rect.y && last.h == rect.h && (last.x + last.w - rect.x).abs() < 1e-6 => last.w = rect.x + rect.w - last.x,
                                 _ => glyphs.push((rect, color)),
@@ -484,6 +483,20 @@ impl Surface {
             above_text: self.placements(term, Layer::AboveText),
         })
     }
+}
+
+pub fn snap_rect(r: Rect, scale: f64, origin: (f64, f64), cell: (f64, f64)) -> Rect {
+    let axis = |start: f64, len: f64, origin: f64, cell: f64| {
+        let begin = ((start + origin) * scale).round() / scale - origin;
+        if len < cell * 0.3 {
+            (begin, (len * scale).round().max(1.0) / scale)
+        } else {
+            (begin, ((start + len + origin) * scale).round() / scale - origin - begin)
+        }
+    };
+    let (x, w) = axis(r.x, r.w, origin.0, cell.0);
+    let (y, h) = axis(r.y, r.h, origin.1, cell.1);
+    Rect { x, y, w, h }
 }
 
 fn mix(fg: RgbColor, bg: RgbColor, alpha: f64) -> RgbColor {
@@ -608,7 +621,22 @@ pub fn add_user_paths() {
 
 #[cfg(test)]
 mod tests {
-    use super::box_arms;
+    use super::{box_arms, snap_rect, Rect};
+
+    #[test]
+    fn thin_lines_keep_one_thickness_and_blocks_tile() {
+        let (scale, cell) = (1.25, (9.6, 20.4));
+        let mut thickness = Vec::new();
+        for row in 0..40 {
+            let y = 6.0 + row as f64 * cell.1 + cell.1 / 2.0 - 0.5;
+            let line = snap_rect(Rect { x: 6.0, y, w: cell.0, h: 1.0 }, scale, (0.0, 47.3), cell);
+            thickness.push((line.h * scale).round() as i64);
+            let a = snap_rect(Rect { x: 6.0, y: 6.0 + row as f64 * cell.1, w: cell.0, h: cell.1 }, scale, (0.0, 47.3), cell);
+            let b = snap_rect(Rect { x: 6.0, y: 6.0 + (row + 1) as f64 * cell.1, w: cell.0, h: cell.1 }, scale, (0.0, 47.3), cell);
+            assert!((a.y + a.h - b.y).abs() < 1e-9);
+        }
+        assert!(thickness.iter().all(|&t| t == 1), "{thickness:?}");
+    }
 
     #[test]
     fn box_arms_match_their_characters() {

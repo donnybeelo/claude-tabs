@@ -1,5 +1,5 @@
 use adw::prelude::*;
-use claude_tabs::surface::{Placement, Rect, RgbColor, Run, Surface, Underline};
+use claude_tabs::surface::{snap_rect, Placement, Rect, RgbColor, Run, Surface, Underline};
 use claude_tabs::tab::Tab;
 use claude_tabs::AppEvent;
 use gtk::glib::translate::IntoGlib;
@@ -332,6 +332,7 @@ impl View {
     fn draw(&self, snapshot: &gtk::Snapshot) {
         let font = self.imp().font.borrow().clone().unwrap_or_else(monospace_font);
         let Some(frame) = self.surface().frame(self.has_focus()) else { return };
+        let cell = self.surface().cell;
         let all = Rect { x: 0.0, y: 0.0, w: self.width() as f64, h: self.height() as f64 };
         snapshot.append_color(&rgba(frame.background, 1.0), &rect(all));
         self.draw_images(snapshot, &frame.below_bg);
@@ -351,11 +352,8 @@ impl View {
                 Some((point.x() as f64 + sx, point.y() as f64 + sy))
             })
             .unwrap_or_default();
-        let snap = |v: f64, o: f64| ((v + o) * scale).round() / scale - o;
         for (r, color) in &frame.glyphs {
-            let (x0, y0) = (snap(r.x, ox), snap(r.y, oy));
-            let (x1, y1) = (snap(r.x + r.w, ox), snap(r.y + r.h, oy));
-            snapshot.append_color(&rgba(*color, 1.0), &rect(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }));
+            snapshot.append_color(&rgba(*color, 1.0), &rect(snap_rect(*r, scale, (ox, oy), cell)));
         }
         if let Some(cursor) = &frame.cursor {
             for r in &cursor.rects {
