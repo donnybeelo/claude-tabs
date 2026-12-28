@@ -80,7 +80,7 @@ impl App {
         let tab = &mut self.tabs[index];
         tab.fx.seen(Instant::now());
         if tab.running.is_none() {
-            let _ = tab.start(self.size, &self.tx, self.light);
+            let _ = tab.start(self.size, &self.tx, self.light, &[("TERM", "xterm-256color".as_ref())]);
         }
         self.screen.invalidate();
         self.dirty = true;

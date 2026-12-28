@@ -1,4 +1,4 @@
-use claude_tabs::surface::{Placement, Rect, RgbColor, Run, Surface, Underline};
+use claude_tabs::surface::{snap_rect, Placement, Rect, RgbColor, Run, Surface, Underline};
 use claude_tabs::tab::Tab;
 use claude_tabs::AppEvent;
 use libghostty_vt::key::{self, Key, Mods};
@@ -346,10 +346,14 @@ impl TermView {
     }
 
     fn draw_images(&self, placements: &[Placement]) {
+        let (scale, cell) = {
+            let surface = self.ivars().surface.borrow();
+            (surface.scale, surface.cell)
+        };
         for placement in placements {
             let Some(image) = self.image(placement) else { continue };
             NSGraphicsContext::saveGraphicsState_class();
-            NSBezierPath::clipRect(ns_rect(placement.clip));
+            NSBezierPath::clipRect(ns_rect(snap_rect(placement.clip, scale, (0.0, 0.0), cell)));
             unsafe {
                 image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
                     ns_rect(placement.dest),

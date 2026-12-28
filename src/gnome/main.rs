@@ -260,12 +260,19 @@ impl App {
     }
 
     fn exit(&self) {
+        for win in self.wins() {
+            win.window.set_visible(false);
+        }
+        if let Some(display) = gdk::Display::default() {
+            display.flush();
+        }
         self.sync_sessions();
         self.save();
         for (_, _, view) in self.views() {
             view.tab().kill();
         }
         self.store.touch();
+        self.store.release();
         for cleanup in self.cleanups.take() {
             let _ = cleanup.join();
         }
@@ -367,8 +374,8 @@ impl App {
         header.set_title_widget(Some(&row));
         let new_tab = gtk::Button::from_icon_name("tab-new-symbolic");
         new_tab.set_tooltip_text(Some("New Tab"));
-        let logo = gtk::Image::from_paintable(gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!("claude.svg"))).ok().as_ref());
-        logo.set_pixel_size(22);
+        let logo = gtk::DrawingArea::builder().content_width(22).content_height(22).valign(gtk::Align::Center).build();
+        logo.set_draw_func(|_, cr, width, _| draw_logo(cr, width as f64));
         logo.set_margin_start(6);
         let start_controls = gtk::WindowControls::new(gtk::PackType::Start);
         let end_controls = gtk::WindowControls::new(gtk::PackType::End);
@@ -486,6 +493,91 @@ impl App {
         window.add_controller(shortcuts);
         win
     }
+}
+
+const LOGO: &str = "m7.09 14.3.2-.87.22-1.12.18-.9.17-1.11.1-.36v-.03l-.08.01-.84 1.15-1.27 1.72-1.01 1.06-.24.1-.42-.21.04-.39.24-.34 1.39-1.78.84-1.11.55-.63v-.08h-.04l-3.7 2.41-.66.08-.29-.27.04-.43.14-.14 1.11-.77 2.76-1.54.04-.14-.04-.07h-.14l-.46-.03-1.57-.04-1.36-.06-1.33-.07-.34-.07-.31-.42.03-.21.28-.18.41.03.88.07 1.33.08.97.06 1.43.15h.22l.03-.1-.07-.06-.06-.06-1.39-.92-1.48-.98-.78-.57-.42-.29-.21-.27-.08-.59.38-.42.52.04.13.03.52.41 1.11.85L6.22 6l.21.17.1-.06v-.04l-.1-.15-.78-1.43-.84-1.46-.38-.6-.1-.36c-.04-.13-.06-.27-.06-.42l.43-.59.24-.08.59.08.24.21.36.83.57 1.3.91 1.76.27.53.14.48.06.15h.1v-.08l.07-1.01.14-1.22.14-1.57.04-.45.22-.53.43-.28.34.15.28.41-.04.25-.15 1.08-.34 1.69-.21 1.15h.13l.14-.15.57-.76.97-1.2.42-.48.5-.53.32-.25h.6l.43.66-.2.69-.62.78-.52.66-.74.99-.45.8.04.06h.1l1.67-.36.91-.15 1.06-.18.49.22.06.22-.2.48-1.15.28-1.34.27-2 .48h-.03l.03.06.9.08.39.03h.95l1.76.13.46.31.27.36-.04.29-.71.35-.95-.22-2.24-.53-.76-.18h-.11v.06l.64.63 1.16 1.05 1.47 1.36.07.34-.18.28-.2-.03-1.29-.98-.5-.43-1.12-.94h-.07v.1l.25.38L11.81 13l.07.63-.1.2-.36.13-.38-.07-.81-1.12-.83-1.27-.67-1.13-.07.06-.41 4.23-.18.21-.42.17-.35-.27-.2-.43-.01-.04Z";
+
+fn path_tokens(path: &str) -> Vec<Result<char, f64>> {
+    let bytes = path.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_alphabetic() {
+            tokens.push(Ok(c as char));
+            i += 1;
+        } else if c.is_ascii_digit() || c == b'.' || c == b'-' {
+            let start = i;
+            i += 1;
+            let mut dot = c == b'.';
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && !dot)) {
+                dot |= bytes[i] == b'.';
+                i += 1;
+            }
+            tokens.push(Err(path[start..i].parse().unwrap_or(0.0)));
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn draw_logo(cr: &gtk::cairo::Context, size: f64) {
+    cr.scale(size / 16.0, size / 16.0);
+    let tokens = path_tokens(LOGO);
+    let (mut x, mut y, mut start) = (0.0, 0.0, (0.0, 0.0));
+    let mut command = 'm';
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Ok(c) = tokens[i] {
+            command = c;
+            i += 1;
+            if c.eq_ignore_ascii_case(&'z') {
+                cr.close_path();
+                (x, y) = start;
+            }
+            continue;
+        }
+        let count = match command.to_ascii_lowercase() {
+            'h' | 'v' => 1,
+            'c' => 6,
+            _ => 2,
+        };
+        let n: Vec<f64> = tokens[i..].iter().take(count).map(|t| t.err().unwrap_or(0.0)).collect();
+        i += count;
+        if n.len() < count {
+            break;
+        }
+        let relative = command.is_ascii_lowercase();
+        let (ox, oy) = if relative { (x, y) } else { (0.0, 0.0) };
+        match command.to_ascii_lowercase() {
+            'm' => {
+                (x, y) = (ox + n[0], oy + n[1]);
+                cr.move_to(x, y);
+                start = (x, y);
+                command = if relative { 'l' } else { 'L' };
+            },
+            'l' => {
+                (x, y) = (ox + n[0], oy + n[1]);
+                cr.line_to(x, y);
+            },
+            'h' => {
+                x = ox + n[0];
+                cr.line_to(x, y);
+            },
+            'v' => {
+                y = oy + n[0];
+                cr.line_to(x, y);
+            },
+            'c' => {
+                cr.curve_to(ox + n[0], oy + n[1], ox + n[2], oy + n[3], ox + n[4], oy + n[5]);
+                (x, y) = (ox + n[4], oy + n[5]);
+            },
+            _ => {},
+        }
+    }
+    cr.set_source_rgb(0xd9 as f64 / 255.0, 0x77 as f64 / 255.0, 0x57 as f64 / 255.0);
+    let _ = cr.fill();
 }
 
 fn build(application: &adw::Application) {

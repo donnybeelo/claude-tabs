@@ -293,10 +293,24 @@ impl View {
         Some(texture)
     }
 
+    fn pixel_grid(&self) -> (f64, (f64, f64)) {
+        let origin = self
+            .native()
+            .and_then(|native| {
+                let point = self.compute_point(&native, &gtk::graphene::Point::new(0.0, 0.0))?;
+                let (sx, sy) = native.surface_transform();
+                Some((point.x() as f64 + sx, point.y() as f64 + sy))
+            })
+            .unwrap_or_default();
+        (self.device_scale(), origin)
+    }
+
     fn draw_images(&self, snapshot: &gtk::Snapshot, placements: &[Placement]) {
+        let (scale, origin) = self.pixel_grid();
+        let cell = self.surface().cell;
         for placement in placements {
             if let Some(texture) = self.texture(placement) {
-                snapshot.push_clip(&rect(placement.clip));
+                snapshot.push_clip(&rect(snap_rect(placement.clip, scale, origin, cell)));
                 snapshot.append_texture(&texture, &rect(placement.dest));
                 snapshot.pop();
             }
@@ -331,8 +345,14 @@ impl View {
 
     fn draw(&self, snapshot: &gtk::Snapshot) {
         let font = self.imp().font.borrow().clone().unwrap_or_else(monospace_font);
-        let Some(frame) = self.surface().frame(self.has_focus()) else { return };
-        let cell = self.surface().cell;
+        let (scale, origin) = self.pixel_grid();
+        let frame = {
+            let mut surface = self.surface();
+            surface.scale = scale;
+            surface.origin = origin;
+            surface.frame(self.has_focus())
+        };
+        let Some(frame) = frame else { return };
         let all = Rect { x: 0.0, y: 0.0, w: self.width() as f64, h: self.height() as f64 };
         snapshot.append_color(&rgba(frame.background, 1.0), &rect(all));
         self.draw_images(snapshot, &frame.below_bg);
@@ -343,17 +363,8 @@ impl View {
         for run in &frame.runs {
             self.draw_run(snapshot, &font, run);
         }
-        let scale = self.device_scale();
-        let (ox, oy) = self
-            .native()
-            .and_then(|native| {
-                let point = self.compute_point(&native, &gtk::graphene::Point::new(0.0, 0.0))?;
-                let (sx, sy) = native.surface_transform();
-                Some((point.x() as f64 + sx, point.y() as f64 + sy))
-            })
-            .unwrap_or_default();
         for (r, color) in &frame.glyphs {
-            snapshot.append_color(&rgba(*color, 1.0), &rect(snap_rect(*r, scale, (ox, oy), cell)));
+            snapshot.append_color(&rgba(*color, 1.0), &rect(*r));
         }
         if let Some(cursor) = &frame.cursor {
             for r in &cursor.rects {

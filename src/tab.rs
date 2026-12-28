@@ -74,7 +74,7 @@ fn colors(light: bool) -> (RgbColor, RgbColor) {
 }
 
 impl Tab {
-    pub fn start(&mut self, size: Size, tx: &Sender<AppEvent>, light: bool) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn start(&mut self, size: Size, tx: &Sender<AppEvent>, light: bool, env: &[(&str, &std::ffi::OsStr)]) -> Result<(), Box<dyn std::error::Error>> {
         let flag = match find_conversation(&self.session) {
             Some(cwd) => {
                 if !cwd.as_os_str().is_empty() {
@@ -91,7 +91,9 @@ impl Tab {
         let mut command = CommandBuilder::new("claude");
         command.args([flag, self.session.as_str()]);
         command.cwd(&self.cwd);
-        command.env("TERM", "xterm-256color");
+        for (key, value) in env {
+            command.env(key, value);
+        }
         command.env("COLORTERM", "truecolor");
         command.env("CLAUDE_TABS_PID", std::process::id().to_string());
         command.env("COLORFGBG", if light { "0;15" } else { "15;0" });
@@ -144,6 +146,7 @@ impl Tab {
         term.on_pty_write(move |_, data| {
             let _ = replies.send(data.to_vec());
         })?
+        .on_xtversion(|_| Some(concat!("claude-tabs ", env!("CARGO_PKG_VERSION"))))?
         .on_title_changed(move |term| {
             let _ = events.send(AppEvent::Title(id, term.title().unwrap_or_default().to_string()));
         })?

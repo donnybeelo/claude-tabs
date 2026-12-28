@@ -83,6 +83,7 @@ pub struct Surface {
     pub tab: Tab,
     pub cell: (f64, f64),
     pub scale: f64,
+    pub origin: (f64, f64),
     pub pointer: (f64, f64),
     view: (f64, f64),
     selecting: Option<Selecting>,
@@ -93,7 +94,7 @@ pub struct Surface {
 
 impl Surface {
     pub fn new(tab: Tab, cell: (f64, f64)) -> Self {
-        Self { tab, cell, scale: 1.0, pointer: (0.0, 0.0), view: (0.0, 0.0), selecting: None, dragging: false, pressed: None, scroll: 0.0 }
+        Self { tab, cell, scale: 1.0, origin: (0.0, 0.0), pointer: (0.0, 0.0), view: (0.0, 0.0), selecting: None, dragging: false, pressed: None, scroll: 0.0 }
     }
 
     pub fn resize(&mut self, width: f64, height: f64) {
@@ -114,7 +115,12 @@ impl Surface {
     }
 
     pub fn start(&mut self, size: Size, tx: &Sender<AppEvent>, light: bool) {
-        if self.tab.running.is_some() || self.tab.start(size, tx, light).is_err() {
+        let (term, terminfo) = terminal_type();
+        let mut env = vec![("TERM", term.as_ref()), ("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1".as_ref())];
+        if let Some(dir) = &terminfo {
+            env.push(("TERMINFO", dir.as_os_str()));
+        }
+        if self.tab.running.is_some() || self.tab.start(size, tx, light, &env).is_err() {
             return;
         }
         if let Some(running) = &mut self.tab.running {
@@ -356,6 +362,49 @@ impl Surface {
         out
     }
 
+    fn virtual_placements(&self, term: &Terminal, holders: &[Holder]) -> Vec<Placement> {
+        let (cw, ch) = self.cell;
+        let mut out = Vec::new();
+        if holders.is_empty() {
+            return out;
+        }
+        let Ok(graphics) = term.kitty_graphics() else { return out };
+        let Ok(mut iterator) = PlacementIterator::new() else { return out };
+        let Ok(mut placements) = iterator.update(&graphics) else { return out };
+        let mut grids: Vec<(u32, u32, u32, u32)> = Vec::new();
+        while let Some(placement) = placements.next() {
+            if placement.is_virtual().unwrap_or(false) {
+                if let (Ok(image), Ok(id)) = (placement.image_id(), placement.placement_id()) {
+                    grids.push((image, id, placement.columns().unwrap_or(0), placement.rows().unwrap_or(0)));
+                }
+            }
+        }
+        for holder in holders {
+            let id = holder.image | (holder.high.unwrap_or(0) << 24);
+            let Some(&(_, _, cols, rows)) = grids.iter().find(|g| g.0 == id && (holder.placement == 0 || g.1 == holder.placement)) else { continue };
+            let Some(image) = graphics.image(id) else { continue };
+            let (Ok(generation), Ok(iw), Ok(ih)) = (image.generation(), image.width(), image.height()) else { continue };
+            if iw == 0 || ih == 0 {
+                continue;
+            }
+            let (iw, ih) = (iw as f64, ih as f64);
+            let cols = if cols == 0 { (iw / (cw * self.scale)).ceil() } else { cols as f64 };
+            let rows = if rows == 0 { (ih / (ch * self.scale)).ceil() } else { rows as f64 };
+            let (bw, bh) = (cols * cw, rows * ch);
+            let fit = (bw / iw).min(bh / ih);
+            let (dw, dh) = (iw * fit, ih * fit);
+            let bx = PAD + (holder.x as f64 - holder.col.unwrap_or(0) as f64) * cw;
+            let by = PAD + (holder.y as f64 - holder.row.unwrap_or(0) as f64) * ch;
+            out.push(Placement {
+                id,
+                generation,
+                clip: Rect { x: PAD + holder.x as f64 * cw, y: PAD + holder.y as f64 * ch, w: holder.width as f64 * cw, h: ch },
+                dest: Rect { x: bx + (bw - dw) / 2.0, y: by + (bh - dh) / 2.0, w: dw, h: dh },
+            });
+        }
+        out
+    }
+
     pub fn frame(&mut self, focused: bool) -> Option<Frame> {
         let (cw, ch) = self.cell;
         let running = self.tab.running.as_mut()?;
@@ -367,8 +416,11 @@ impl Surface {
         let mut runs: Vec<Run> = Vec::new();
         let mut glyphs: Vec<(Rect, RgbColor)> = Vec::new();
         let scale = self.scale;
+        let (ox, oy) = self.origin;
+        let light = ((ch / 16.0).round().max(1.0) * scale).round().max(1.0);
         let mut under_cursor: Option<Run> = None;
         let mut text = String::new();
+        let mut holders: Vec<Holder> = Vec::new();
         if let Ok(mut row_it) = rows.update(&frame) {
             let mut y = 0;
             while let Some(row) = row_it.next() {
@@ -377,6 +429,7 @@ impl Surface {
                     continue;
                 };
                 let mut x = 0;
+                let mut run: Option<Holder> = None;
                 while let Some(cell) = cell_it.next() {
                     let style = cell.has_styling().unwrap_or(false).then(|| cell.style().ok()).flatten();
                     let mut fg = cell.fg_color().ok().flatten().unwrap_or(colors.foreground);
@@ -395,19 +448,61 @@ impl Surface {
                     }
                     text.clear();
                     let visible = cell.graphemes_len().unwrap_or(0) > 0 && cell.graphemes_utf8(&mut text).is_ok() && !style.is_some_and(|s| s.invisible);
+                    if visible && text.starts_with(PLACEHOLDER) {
+                        let mut marks = text.chars().skip(1).map(diacritic_index);
+                        let cell = Holder {
+                            x,
+                            y,
+                            width: 1,
+                            image: style.map_or(0, |s| color_id(s.fg_color)),
+                            high: None,
+                            placement: style.map_or(0, |s| color_id(s.underline_color)),
+                            row: marks.next().flatten(),
+                            col: marks.next().flatten(),
+                        };
+                        let high = marks.next().flatten().filter(|&h| h < 256);
+                        let cell = Holder { high, ..cell };
+                        match run.as_mut() {
+                            Some(last) if last.continues(&cell) => last.width += 1,
+                            _ => {
+                                holders.extend(run.take());
+                                run = Some(Holder { row: Some(cell.row.unwrap_or(0)), col: Some(cell.col.unwrap_or(0)), ..cell });
+                            },
+                        }
+                        x += 1;
+                        continue;
+                    }
+                    holders.extend(run.take());
                     let mut chars = text.chars();
-                    let shape = match (chars.next(), chars.next()) {
-                        (Some(c), None) if visible => block_shape(c, cw, ch),
+                    let single = match (chars.next(), chars.next()) {
+                        (Some(c), None) if visible => Some(c),
                         _ => None,
                     };
-                    if let Some((parts, alpha)) = shape {
-                        let color = mix(fg, bg.unwrap_or(colors.background), alpha);
-                        for [x0, y0, x1, y1] in parts {
-                            let (left, top) = (PAD + (x as f64 + x0) * cw, PAD + (y as f64 + y0) * ch);
-                            let exact = Rect { x: left, y: top, w: (x1 - x0) * cw, h: (y1 - y0) * ch };
-                            let rect = snap_rect(exact, scale, (0.0, 0.0), (cw, ch));
+                    let edge = |v: f64, o: f64| ((v + o) * scale).round();
+                    let (dx, dy) = (edge(PAD + x as f64 * cw, ox), edge(PAD + y as f64 * ch, oy));
+                    let (dw, dh) = (edge(PAD + (x + 1) as f64 * cw, ox) - dx, edge(PAD + (y + 1) as f64 * ch, oy) - dy);
+                    let logical = |[x0, y0, x1, y1]: [f64; 4]| Rect { x: (dx + x0) / scale - ox, y: (dy + y0) / scale - oy, w: (x1 - x0) / scale, h: (y1 - y0) / scale };
+                    if let Some(pixels) = single.and_then(|c| curve_pixels(c, dw, dh, light)) {
+                        let back = bg.unwrap_or(colors.background);
+                        for (px, py, alpha) in pixels {
+                            let rect = logical([px, py, px + 1.0, py + 1.0]);
+                            let color = mix(fg, back, alpha);
                             match glyphs.last_mut() {
-                                Some((last, c)) if *c == color && last.y == rect.y && last.h == rect.h && (last.x + last.w - rect.x).abs() < 1e-6 => last.w = rect.x + rect.w - last.x,
+                                Some((last, c)) if *c == color && last.y == rect.y && (last.x + last.w - rect.x).abs() < 1e-6 => last.w += rect.w,
+                                _ => glyphs.push((rect, color)),
+                            }
+                        }
+                        x += 1;
+                        continue;
+                    }
+                    if let Some((parts, alpha)) = single.and_then(|c| block_shape(c, dw, dh, light)) {
+                        let color = mix(fg, bg.unwrap_or(colors.background), alpha);
+                        for part in parts {
+                            let rect = logical(part);
+                            match glyphs.last_mut() {
+                                Some((last, c)) if *c == color && last.y == rect.y && last.h == rect.h && rect.x >= last.x - 1e-6 && rect.x <= last.x + last.w + 1e-6 => {
+                                    last.w = (rect.x + rect.w).max(last.x + last.w) - last.x
+                                },
                                 _ => glyphs.push((rect, color)),
                             }
                         }
@@ -445,6 +540,7 @@ impl Surface {
                     }
                     x += 1;
                 }
+                holders.extend(run.take());
                 y += 1;
             }
         }
@@ -472,6 +568,8 @@ impl Surface {
         let background = colors.background;
         drop(frame);
         let term = &self.tab.running.as_ref()?.term;
+        let mut below_text = self.placements(term, Layer::BelowText);
+        below_text.extend(self.virtual_placements(term, &holders));
         Some(Frame {
             background,
             fills,
@@ -479,11 +577,97 @@ impl Surface {
             glyphs,
             cursor,
             below_bg: self.placements(term, Layer::BelowBg),
-            below_text: self.placements(term, Layer::BelowText),
+            below_text,
             above_text: self.placements(term, Layer::AboveText),
         })
     }
 }
+
+const PLACEHOLDER: char = '\u{10EEEE}';
+
+struct Holder {
+    x: usize,
+    y: usize,
+    width: usize,
+    image: u32,
+    high: Option<u32>,
+    placement: u32,
+    row: Option<u32>,
+    col: Option<u32>,
+}
+
+impl Holder {
+    fn continues(&self, next: &Holder) -> bool {
+        self.image == next.image
+            && self.placement == next.placement
+            && next.row.is_none_or(|row| Some(row) == self.row)
+            && next.col.is_none_or(|col| Some(col) == self.col.map(|c| c + self.width as u32))
+            && next.high.is_none_or(|high| Some(high) == self.high)
+    }
+}
+
+fn color_id(color: libghostty_vt::style::StyleColor) -> u32 {
+    use libghostty_vt::style::StyleColor;
+    match color {
+        StyleColor::None => 0,
+        StyleColor::Palette(index) => index.0 as u32,
+        StyleColor::Rgb(c) => (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32,
+    }
+}
+
+fn diacritic_index(c: char) -> Option<u32> {
+    DIACRITICS.binary_search(&c).ok().map(|i| i as u32)
+}
+
+fn terminal_type() -> (&'static str, Option<std::path::PathBuf>) {
+    use std::path::{Path, PathBuf};
+    let has = |dir: &Path| dir.join("x/xterm-ghostty").exists() || dir.join("78/xterm-ghostty").exists();
+    let home = crate::store::home();
+    let mut dirs: Vec<PathBuf> = std::env::var_os("TERMINFO").map(PathBuf::from).into_iter().collect();
+    dirs.push(home.join(".terminfo"));
+    if let Some(list) = std::env::var_os("TERMINFO_DIRS") {
+        dirs.extend(std::env::split_paths(&list));
+    }
+    for dir in ["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo", "/usr/lib/terminfo", "/usr/local/share/terminfo", "/opt/homebrew/share/terminfo"] {
+        dirs.push(dir.into());
+    }
+    if dirs.iter().any(|dir| has(dir)) {
+        return ("xterm-ghostty", None);
+    }
+    let bundled = [PathBuf::from("/Applications/Ghostty.app/Contents/Resources/terminfo"), home.join("Applications/Ghostty.app/Contents/Resources/terminfo")];
+    match bundled.into_iter().find(|dir| has(dir)) {
+        Some(dir) => ("xterm-ghostty", Some(dir)),
+        None => ("xterm-256color", None),
+    }
+}
+
+const DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030d}', '\u{030e}', '\u{0310}', '\u{0312}', '\u{033d}', '\u{033e}', '\u{033f}', '\u{0346}', '\u{034a}', '\u{034b}', '\u{034c}',
+    '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}', '\u{035b}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036a}', '\u{036b}', '\u{036c}', '\u{036d}', '\u{036e}', '\u{036f}', '\u{0483}', '\u{0484}', '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}',
+    '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}', '\u{0598}', '\u{0599}', '\u{059c}', '\u{059d}', '\u{059e}', '\u{059f}', '\u{05a0}', '\u{05a1}',
+    '\u{05a8}', '\u{05a9}', '\u{05ab}', '\u{05ac}', '\u{05af}', '\u{05c4}', '\u{0610}', '\u{0611}', '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}',
+    '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}', '\u{0659}', '\u{065a}', '\u{065b}', '\u{065d}', '\u{065e}', '\u{06d6}', '\u{06d7}', '\u{06d8}',
+    '\u{06d9}', '\u{06da}', '\u{06db}', '\u{06dc}', '\u{06df}', '\u{06e0}', '\u{06e1}', '\u{06e2}', '\u{06e4}', '\u{06e7}', '\u{06e8}', '\u{06eb}',
+    '\u{06ec}', '\u{0730}', '\u{0732}', '\u{0733}', '\u{0735}', '\u{0736}', '\u{073a}', '\u{073d}', '\u{073f}', '\u{0740}', '\u{0741}', '\u{0743}',
+    '\u{0745}', '\u{0747}', '\u{0749}', '\u{074a}', '\u{07eb}', '\u{07ec}', '\u{07ed}', '\u{07ee}', '\u{07ef}', '\u{07f0}', '\u{07f1}', '\u{07f3}',
+    '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}', '\u{081b}', '\u{081c}', '\u{081d}', '\u{081e}', '\u{081f}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082a}', '\u{082b}', '\u{082c}', '\u{082d}', '\u{0951}', '\u{0953}', '\u{0954}',
+    '\u{0f82}', '\u{0f83}', '\u{0f86}', '\u{0f87}', '\u{135d}', '\u{135e}', '\u{135f}', '\u{17dd}', '\u{193a}', '\u{1a17}', '\u{1a75}', '\u{1a76}',
+    '\u{1a77}', '\u{1a78}', '\u{1a79}', '\u{1a7a}', '\u{1a7b}', '\u{1a7c}', '\u{1b6b}', '\u{1b6d}', '\u{1b6e}', '\u{1b6f}', '\u{1b70}', '\u{1b71}',
+    '\u{1b72}', '\u{1b73}', '\u{1cd0}', '\u{1cd1}', '\u{1cd2}', '\u{1cda}', '\u{1cdb}', '\u{1ce0}', '\u{1dc0}', '\u{1dc1}', '\u{1dc3}', '\u{1dc4}',
+    '\u{1dc5}', '\u{1dc6}', '\u{1dc7}', '\u{1dc8}', '\u{1dc9}', '\u{1dcb}', '\u{1dcc}', '\u{1dd1}', '\u{1dd2}', '\u{1dd3}', '\u{1dd4}', '\u{1dd5}',
+    '\u{1dd6}', '\u{1dd7}', '\u{1dd8}', '\u{1dd9}', '\u{1dda}', '\u{1ddb}', '\u{1ddc}', '\u{1ddd}', '\u{1dde}', '\u{1ddf}', '\u{1de0}', '\u{1de1}',
+    '\u{1de2}', '\u{1de3}', '\u{1de4}', '\u{1de5}', '\u{1de6}', '\u{1dfe}', '\u{20d0}', '\u{20d1}', '\u{20d4}', '\u{20d5}', '\u{20d6}', '\u{20d7}',
+    '\u{20db}', '\u{20dc}', '\u{20e1}', '\u{20e7}', '\u{20e9}', '\u{20f0}', '\u{2cef}', '\u{2cf0}', '\u{2cf1}', '\u{2de0}', '\u{2de1}', '\u{2de2}',
+    '\u{2de3}', '\u{2de4}', '\u{2de5}', '\u{2de6}', '\u{2de7}', '\u{2de8}', '\u{2de9}', '\u{2dea}', '\u{2deb}', '\u{2dec}', '\u{2ded}', '\u{2dee}',
+    '\u{2def}', '\u{2df0}', '\u{2df1}', '\u{2df2}', '\u{2df3}', '\u{2df4}', '\u{2df5}', '\u{2df6}', '\u{2df7}', '\u{2df8}', '\u{2df9}', '\u{2dfa}',
+    '\u{2dfb}', '\u{2dfc}', '\u{2dfd}', '\u{2dfe}', '\u{2dff}', '\u{a66f}', '\u{a67c}', '\u{a67d}', '\u{a6f0}', '\u{a6f1}', '\u{a8e0}', '\u{a8e1}',
+    '\u{a8e2}', '\u{a8e3}', '\u{a8e4}', '\u{a8e5}', '\u{a8e6}', '\u{a8e7}', '\u{a8e8}', '\u{a8e9}', '\u{a8ea}', '\u{a8eb}', '\u{a8ec}', '\u{a8ed}',
+    '\u{a8ee}', '\u{a8ef}', '\u{a8f0}', '\u{a8f1}', '\u{aab0}', '\u{aab2}', '\u{aab3}', '\u{aab7}', '\u{aab8}', '\u{aabe}', '\u{aabf}', '\u{aac1}',
+    '\u{fe20}', '\u{fe21}', '\u{fe22}', '\u{fe23}', '\u{fe24}', '\u{fe25}', '\u{fe26}', '\u{10a0f}', '\u{10a38}', '\u{1d185}', '\u{1d186}', '\u{1d187}',
+    '\u{1d188}', '\u{1d189}', '\u{1d1aa}', '\u{1d1ab}', '\u{1d1ac}', '\u{1d1ad}', '\u{1d242}', '\u{1d243}', '\u{1d244}',
+];
 
 pub fn snap_rect(r: Rect, scale: f64, origin: (f64, f64), cell: (f64, f64)) -> Rect {
     let axis = |start: f64, len: f64, origin: f64, cell: f64| {
@@ -504,52 +688,217 @@ fn mix(fg: RgbColor, bg: RgbColor, alpha: f64) -> RgbColor {
     RgbColor { r: blend(fg.r, bg.r), g: blend(fg.g, bg.g), b: blend(fg.b, bg.b) }
 }
 
-const BOX_ARMS: &str = "0101 0202 1010 2020 - - - - - - - - \
-0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 \
-1110 1210 2110 1120 2120 2210 1220 2220 1011 1012 2011 1021 2021 2012 1022 2022 \
-0111 0112 0211 0212 0121 0122 0221 0222 1101 1102 1201 1202 2101 2102 2201 2202 \
-1111 1112 1211 1212 2111 1121 2121 2112 2211 1122 1221 2212 1222 2122 2221 2222 \
-0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010";
+const BOX_LINES: [(char, &str); 109] = [
+    ('\u{2500}', "0101"), ('\u{2501}', "0202"), ('\u{2502}', "1010"), ('\u{2503}', "2020"), ('\u{250c}', "0110"), ('\u{250d}', "0210"),
+    ('\u{250e}', "0120"), ('\u{250f}', "0220"), ('\u{2510}', "0011"), ('\u{2511}', "0012"), ('\u{2512}', "0021"), ('\u{2513}', "0022"),
+    ('\u{2514}', "1100"), ('\u{2515}', "1200"), ('\u{2516}', "2100"), ('\u{2517}', "2200"), ('\u{2518}', "1001"), ('\u{2519}', "1002"),
+    ('\u{251a}', "2001"), ('\u{251b}', "2002"), ('\u{251c}', "1110"), ('\u{251d}', "1210"), ('\u{251e}', "2110"), ('\u{251f}', "1120"),
+    ('\u{2520}', "2120"), ('\u{2521}', "2210"), ('\u{2522}', "1220"), ('\u{2523}', "2220"), ('\u{2524}', "1011"), ('\u{2525}', "1012"),
+    ('\u{2526}', "2011"), ('\u{2527}', "1021"), ('\u{2528}', "2021"), ('\u{2529}', "2012"), ('\u{252a}', "1022"), ('\u{252b}', "2022"),
+    ('\u{252c}', "0111"), ('\u{252d}', "0112"), ('\u{252e}', "0211"), ('\u{252f}', "0212"), ('\u{2530}', "0121"), ('\u{2531}', "0122"),
+    ('\u{2532}', "0221"), ('\u{2533}', "0222"), ('\u{2534}', "1101"), ('\u{2535}', "1102"), ('\u{2536}', "1201"), ('\u{2537}', "1202"),
+    ('\u{2538}', "2101"), ('\u{2539}', "2102"), ('\u{253a}', "2201"), ('\u{253b}', "2202"), ('\u{253c}', "1111"), ('\u{253d}', "1112"),
+    ('\u{253e}', "1211"), ('\u{253f}', "1212"), ('\u{2540}', "2111"), ('\u{2541}', "1121"), ('\u{2542}', "2121"), ('\u{2543}', "2112"),
+    ('\u{2544}', "2211"), ('\u{2545}', "1122"), ('\u{2546}', "1221"), ('\u{2547}', "2212"), ('\u{2548}', "1222"), ('\u{2549}', "2122"),
+    ('\u{254a}', "2221"), ('\u{254b}', "2222"), ('\u{2550}', "0303"), ('\u{2551}', "3030"), ('\u{2552}', "0310"), ('\u{2553}', "0130"),
+    ('\u{2554}', "0330"), ('\u{2555}', "0013"), ('\u{2556}', "0031"), ('\u{2557}', "0033"), ('\u{2558}', "1300"), ('\u{2559}', "3100"),
+    ('\u{255a}', "3300"), ('\u{255b}', "1003"), ('\u{255c}', "3001"), ('\u{255d}', "3003"), ('\u{255e}', "1310"), ('\u{255f}', "3130"),
+    ('\u{2560}', "3330"), ('\u{2561}', "1013"), ('\u{2562}', "3031"), ('\u{2563}', "3033"), ('\u{2564}', "0313"), ('\u{2565}', "0131"),
+    ('\u{2566}', "0333"), ('\u{2567}', "1303"), ('\u{2568}', "3101"), ('\u{2569}', "3303"), ('\u{256a}', "1313"), ('\u{256b}', "3131"),
+    ('\u{256c}', "3333"), ('\u{2574}', "0001"), ('\u{2575}', "1000"), ('\u{2576}', "0100"), ('\u{2577}', "0010"), ('\u{2578}', "0002"),
+    ('\u{2579}', "2000"), ('\u{257a}', "0200"), ('\u{257b}', "0020"), ('\u{257c}', "0201"), ('\u{257d}', "1020"), ('\u{257e}', "0102"),
+    ('\u{257f}', "2010"),
+];
 
 fn box_arms(n: u32) -> Option<[u8; 4]> {
-    let index = match n {
-        0x2500..=0x254B => n - 0x2500,
-        0x2574..=0x257F => n - 0x2574 + 76,
-        _ => return None,
-    };
-    let arms = BOX_ARMS.split_whitespace().nth(index as usize)?.as_bytes();
-    (arms.len() == 4).then(|| [arms[0] - b'0', arms[1] - b'0', arms[2] - b'0', arms[3] - b'0'])
+    let c = char::from_u32(n)?;
+    let (_, arms) = BOX_LINES[BOX_LINES.binary_search_by_key(&c, |(c, _)| *c).ok()?];
+    let arms = arms.as_bytes();
+    Some([arms[0] - b'0', arms[1] - b'0', arms[2] - b'0', arms[3] - b'0'])
 }
 
-fn box_lines([up, right, down, left]: [f64; 4], cw: f64, ch: f64) -> Vec<[f64; 4]> {
-    let across_x = up.max(down) / cw / 2.0;
-    let across_y = left.max(right) / ch / 2.0;
+fn box_lines([up, right, down, left]: [u8; 4], w: f64, h: f64, light: f64) -> Vec<[f64; 4]> {
+    let heavy = light * 2.0;
+    let (h_light_top, h_heavy_top) = (((h - light) / 2.0).floor(), ((h - heavy) / 2.0).floor());
+    let (h_light_bottom, h_heavy_bottom) = (h_light_top + light, h_heavy_top + heavy);
+    let (h_double_top, h_double_bottom) = (h_light_top - light, h_light_bottom + light);
+    let (v_light_left, v_heavy_left) = (((w - light) / 2.0).floor(), ((w - heavy) / 2.0).floor());
+    let (v_light_right, v_heavy_right) = (v_light_left + light, v_heavy_left + heavy);
+    let (v_double_left, v_double_right) = (v_light_left - light, v_light_right + light);
+    let (heavy_across, double_across) = (left == 2 || right == 2, left == 3 || right == 3);
+    let (heavy_upright, double_upright) = (up == 2 || down == 2, up == 3 || down == 3);
+    let up_bottom = if heavy_across {
+        h_heavy_bottom
+    } else if left != right || down == up {
+        if double_across { h_double_bottom } else { h_light_bottom }
+    } else if left == 0 && right == 0 {
+        h_light_bottom
+    } else {
+        h_light_top
+    };
+    let down_top = if heavy_across {
+        h_heavy_top
+    } else if left != right || up == down {
+        if double_across { h_double_top } else { h_light_top }
+    } else if left == 0 && right == 0 {
+        h_light_top
+    } else {
+        h_light_bottom
+    };
+    let left_right = if heavy_upright {
+        v_heavy_right
+    } else if up != down || left == right {
+        if double_upright { v_double_right } else { v_light_right }
+    } else if up == 0 && down == 0 {
+        v_light_right
+    } else {
+        v_light_left
+    };
+    let right_left = if heavy_upright {
+        v_heavy_left
+    } else if up != down || right == left {
+        if double_upright { v_double_left } else { v_light_left }
+    } else if up == 0 && down == 0 {
+        v_light_left
+    } else {
+        v_light_right
+    };
     let mut parts = Vec::new();
-    if left > 0.0 {
-        parts.push([0.0, 0.5 - left / ch / 2.0, 0.5 + across_x, 0.5 + left / ch / 2.0]);
+    match up {
+        1 => parts.push([v_light_left, 0.0, v_light_right, up_bottom]),
+        2 => parts.push([v_heavy_left, 0.0, v_heavy_right, up_bottom]),
+        3 => {
+            parts.push([v_double_left, 0.0, v_light_left, if left == 3 { h_light_top } else { up_bottom }]);
+            parts.push([v_light_right, 0.0, v_double_right, if right == 3 { h_light_top } else { up_bottom }]);
+        },
+        _ => {},
     }
-    if right > 0.0 {
-        parts.push([0.5 - across_x, 0.5 - right / ch / 2.0, 1.0, 0.5 + right / ch / 2.0]);
+    match right {
+        1 => parts.push([right_left, h_light_top, w, h_light_bottom]),
+        2 => parts.push([right_left, h_heavy_top, w, h_heavy_bottom]),
+        3 => {
+            parts.push([if up == 3 { v_light_right } else { right_left }, h_double_top, w, h_light_top]);
+            parts.push([if down == 3 { v_light_right } else { right_left }, h_light_bottom, w, h_double_bottom]);
+        },
+        _ => {},
     }
-    if up > 0.0 {
-        parts.push([0.5 - up / cw / 2.0, 0.0, 0.5 + up / cw / 2.0, 0.5 + across_y]);
+    match down {
+        1 => parts.push([v_light_left, down_top, v_light_right, h]),
+        2 => parts.push([v_heavy_left, down_top, v_heavy_right, h]),
+        3 => {
+            parts.push([v_double_left, if left == 3 { h_light_bottom } else { down_top }, v_light_left, h]);
+            parts.push([v_light_right, if right == 3 { h_light_bottom } else { down_top }, v_double_right, h]);
+        },
+        _ => {},
     }
-    if down > 0.0 {
-        parts.push([0.5 - down / cw / 2.0, 0.5 - across_y, 0.5 + down / cw / 2.0, 1.0]);
+    match left {
+        1 => parts.push([0.0, h_light_top, left_right, h_light_bottom]),
+        2 => parts.push([0.0, h_heavy_top, left_right, h_heavy_bottom]),
+        3 => {
+            parts.push([0.0, h_double_top, if up == 3 { v_light_left } else { left_right }, h_light_top]);
+            parts.push([0.0, h_light_bottom, if down == 3 { v_light_left } else { left_right }, h_double_bottom]);
+        },
+        _ => {},
     }
     parts
 }
 
-fn block_shape(c: char, cw: f64, ch: f64) -> Option<(Vec<[f64; 4]>, f64)> {
-    let eighth = |n: u32| n as f64 / 8.0;
-    let thin = (ch / 16.0).round().max(1.0);
-    let full = [0.0, 0.0, 1.0, 1.0];
-    let quadrants = [[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 1.0, 0.5], [0.0, 0.5, 0.5, 1.0], [0.5, 0.5, 1.0, 1.0]];
+fn dashes(count: f64, across: bool, w: f64, h: f64, thick: f64, gap: f64, light: f64) -> Vec<[f64; 4]> {
+    let length = if across { w } else { h };
+    if length < count * 2.0 {
+        return box_lines(if across { [0, 1, 0, 1] } else { [1, 0, 1, 0] }, w, h, light);
+    }
+    let gap = gap.min((length / (2.0 * count)).floor());
+    let total = length - count * gap;
+    let (dash, mut extra) = ((total / count).floor(), total % count);
+    let middle = (((if across { h } else { w }) - thick) / 2.0).floor();
+    let mut at = if across { (gap / 2.0).floor() } else { 0.0 };
+    let mut parts = Vec::new();
+    for _ in 0..count as usize {
+        let mut end = at + dash;
+        if extra > 0.0 {
+            extra -= 1.0;
+            end += 1.0;
+        }
+        parts.push(if across { [at, middle, end, middle + thick] } else { [middle, at, middle + thick, end] });
+        at = end + gap;
+    }
+    parts
+}
+
+fn curve_pixels(c: char, w: f64, h: f64, light: f64) -> Option<Vec<(f64, f64, f64)>> {
+    let (x, y) = (((w - light) / 2.0).floor() + light / 2.0, ((h - light) / 2.0).floor() + light / 2.0);
+    let corner = |sx: f64, sy: f64| {
+        let (edge_x, edge_y) = (if sx > 0.0 { w } else { 0.0 }, if sy > 0.0 { h } else { 0.0 });
+        let r = (edge_x - x).abs().min((edge_y - y).abs());
+        let (cx, cy) = (x + sx * r, y + sy * r);
+        let arc = (0..=16).map(|i| {
+            let a = i as f64 / 16.0 * std::f64::consts::FRAC_PI_2;
+            (cx - sx * r * a.sin(), cy - sy * r * a.cos())
+        });
+        vec![std::iter::once((edge_x, y)).chain(arc).chain(std::iter::once((x, edge_y))).collect::<Vec<_>>()]
+    };
+    let (over_x, over_y) = ((w / h).min(1.0) * 0.5, (h / w).min(1.0) * 0.5);
+    let rising = vec![(w + over_x, -over_y), (-over_x, h + over_y)];
+    let falling = vec![(-over_x, -over_y), (w + over_x, h + over_y)];
+    let lines = match c {
+        '╭' => corner(1.0, 1.0),
+        '╮' => corner(-1.0, 1.0),
+        '╯' => corner(-1.0, -1.0),
+        '╰' => corner(1.0, -1.0),
+        '╱' => vec![rising],
+        '╲' => vec![falling],
+        '╳' => vec![rising, falling],
+        _ => return None,
+    };
+    let distance = |(px, py): (f64, f64), (ax, ay): (f64, f64), (bx, by): (f64, f64)| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+        ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+    };
+    let mut pixels = Vec::new();
+    for py in 0..h as usize {
+        for px in 0..w as usize {
+            let centre = (px as f64 + 0.5, py as f64 + 0.5);
+            let nearest = lines.iter().flat_map(|line| line.windows(2)).map(|pair| distance(centre, pair[0], pair[1])).fold(f64::MAX, f64::min);
+            let alpha = (light / 2.0 + 0.5 - nearest).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                pixels.push((px as f64, py as f64, alpha));
+            }
+        }
+    }
+    Some(pixels)
+}
+
+fn block_shape(c: char, w: f64, h: f64, light: f64) -> Option<(Vec<[f64; 4]>, f64)> {
     let n = c as u32;
     if let Some(arms) = box_arms(n) {
-        return Some((box_lines(arms.map(|w| w as f64 * thin), cw, ch), 1.0));
+        return Some((box_lines(arms, w, h, light), 1.0));
     }
-    Some(match n {
+    let heavy = light * 2.0;
+    let small = light.max(4.0);
+    let dashed = match n {
+        0x2504 => Some((3.0, true, light, small)),
+        0x2505 => Some((3.0, true, heavy, small)),
+        0x2506 => Some((3.0, false, light, small)),
+        0x2507 => Some((3.0, false, heavy, small)),
+        0x2508 => Some((4.0, true, light, small)),
+        0x2509 => Some((4.0, true, heavy, small)),
+        0x250A => Some((4.0, false, light, small)),
+        0x250B => Some((4.0, false, heavy, small)),
+        0x254C => Some((2.0, true, light, light)),
+        0x254D => Some((2.0, true, heavy, heavy)),
+        0x254E => Some((2.0, false, light, heavy)),
+        0x254F => Some((2.0, false, heavy, heavy)),
+        _ => None,
+    };
+    if let Some((count, across, thick, gap)) = dashed {
+        return Some((dashes(count, across, w, h, thick, gap, light), 1.0));
+    }
+    let eighth = |n: u32| n as f64 / 8.0;
+    let full = [0.0, 0.0, 1.0, 1.0];
+    let quadrants = [[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 1.0, 0.5], [0.0, 0.5, 0.5, 1.0], [0.5, 0.5, 1.0, 1.0]];
+    let (parts, alpha): (Vec<[f64; 4]>, f64) = match n {
         0x2580 => (vec![[0.0, 0.0, 1.0, 0.5]], 1.0),
         0x2581..=0x2588 => (vec![[0.0, 1.0 - eighth(n - 0x2580), 1.0, 1.0]], 1.0),
         0x2589..=0x258F => (vec![[0.0, 0.0, eighth(0x2590 - n), 1.0]], 1.0),
@@ -564,7 +913,8 @@ fn block_shape(c: char, cw: f64, ch: f64) -> Option<(Vec<[f64; 4]>, f64)> {
             ((0..4).filter(|bit| mask & (1 << bit) != 0).map(|bit| quadrants[bit]).collect(), 1.0)
         },
         _ => return None,
-    })
+    };
+    Some((parts.into_iter().map(|[x0, y0, x1, y1]| [(x0 * w).round(), (y0 * h).round(), (x1 * w).round(), (y1 * h).round()]).collect(), alpha))
 }
 
 fn new_selecting() -> Option<Selecting> {
@@ -621,7 +971,54 @@ pub fn add_user_paths() {
 
 #[cfg(test)]
 mod tests {
-    use super::{box_arms, snap_rect, Rect};
+    use super::{block_shape, box_arms, curve_pixels, diacritic_index, snap_rect, Holder, Rect, BOX_LINES, DIACRITICS};
+
+    #[test]
+    fn rounded_corners_meet_straight_lines_exactly() {
+        for (w, h, light) in [(17.0, 37.0, 2.0), (10.0, 21.0, 1.0), (13.0, 28.0, 2.0)] {
+            let (across, _) = block_shape('─', w, h, light).unwrap();
+            let (upright, _) = block_shape('│', w, h, light).unwrap();
+            let solid = |pixels: &[(f64, f64, f64)], at_x: Option<f64>, at_y: Option<f64>| {
+                let mut found: Vec<f64> = pixels.iter().filter(|p| p.2 > 0.9 && at_x.map_or(true, |x| p.0 == x) && at_y.map_or(true, |y| p.1 == y)).map(|p| if at_x.is_some() { p.1 } else { p.0 }).collect();
+                found.sort_by(f64::total_cmp);
+                found
+            };
+            for (c, side_x, side_y) in [('╭', w - 1.0, h - 1.0), ('╮', 0.0, h - 1.0), ('╯', 0.0, 0.0), ('╰', w - 1.0, 0.0)] {
+                let pixels = curve_pixels(c, w, h, light).unwrap();
+                assert_eq!(solid(&pixels, Some(side_x), None), (across[0][1] as usize..across[0][3] as usize).map(|v| v as f64).collect::<Vec<_>>(), "{c} {w}x{h}");
+                assert_eq!(solid(&pixels, None, Some(side_y)), (upright[0][0] as usize..upright[0][2] as usize).map(|v| v as f64).collect::<Vec<_>>(), "{c} {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn line_characters_stay_on_whole_pixels_inside_the_cell() {
+        let dashes = ['┄', '┅', '┆', '┇', '┈', '┉', '┊', '┋', '╌', '╍', '╎', '╏'];
+        for (w, h, light) in [(12.0, 25.0, 1.0), (13.0, 28.0, 2.0), (9.0, 18.0, 1.0)] {
+            for c in BOX_LINES.iter().map(|(c, _)| *c).chain(dashes) {
+                let (parts, _) = block_shape(c, w, h, light).expect("drawn");
+                assert!(!parts.is_empty(), "{c}");
+                for [x0, y0, x1, y1] in parts {
+                    assert!([x0, y0, x1, y1].iter().all(|v| v.fract() == 0.0), "{c} {x0} {y0} {x1} {y1}");
+                    assert!(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h, "{c} {x0} {y0} {x1} {y1}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn placeholder_marks_and_runs_follow_the_kitty_rules() {
+        assert_eq!(diacritic_index('\u{0305}'), Some(0));
+        assert_eq!(diacritic_index(DIACRITICS[296]), Some(296));
+        assert_eq!(diacritic_index('a'), None);
+        let cell = |row, col| Holder { x: 0, y: 0, width: 1, image: 42, high: None, placement: 0, row, col };
+        let run = Holder { width: 3, ..cell(Some(2), Some(5)) };
+        assert!(run.continues(&cell(None, None)));
+        assert!(run.continues(&cell(Some(2), Some(8))));
+        assert!(!run.continues(&cell(Some(2), Some(7))));
+        assert!(!run.continues(&cell(Some(3), None)));
+        assert!(!run.continues(&Holder { image: 43, ..cell(None, None) }));
+    }
 
     #[test]
     fn thin_lines_keep_one_thickness_and_blocks_tile() {

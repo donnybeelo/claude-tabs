@@ -164,6 +164,10 @@ impl Store {
     pub fn touch(&self) {
         let _ = self.file.set_modified(SystemTime::now());
     }
+
+    pub fn release(&self) {
+        let _ = self.file.unlock();
+    }
 }
 
 #[cfg(test)]
