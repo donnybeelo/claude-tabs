@@ -13,6 +13,7 @@ A tab manager for the [Claude Code CLI](https://claude.com/claude-code). Each ta
 | Ctrl+PgDn / Ctrl+PgUp | Next / previous tab |
 | Ctrl+1 – Ctrl+8 | Go to tab 1–8 |
 | Ctrl+9 | Go to last tab |
+| Ctrl+Q | Quit (your tabs come back next time) |
 
 ## Requirements
 

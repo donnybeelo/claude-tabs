@@ -185,6 +185,15 @@ impl App {
         self.activate(index);
     }
 
+    fn quit_keeping_tabs(&mut self) {
+        self.sync_sessions();
+        for tab in &mut self.tabs {
+            tab.kill();
+        }
+        self.store.touch();
+        self.quit = true;
+    }
+
     fn save(&self) {
         let tabs = self
             .tabs
@@ -259,6 +268,7 @@ impl App {
             KeyCode::Char('t') if ctrl => return self.new_tab(false),
             KeyCode::Char('t' | 'T') if ctrl_shift => return self.restore_tab(),
             KeyCode::Char('w') if ctrl => return self.close_tab(self.active),
+            KeyCode::Char('q') if ctrl => return self.quit_keeping_tabs(),
             KeyCode::PageDown if ctrl => return self.activate((self.active + 1) % count),
             KeyCode::PageUp if ctrl => return self.activate((self.active + count - 1) % count),
             KeyCode::Char('9') if ctrl => return self.activate(count - 1),
@@ -487,11 +497,7 @@ impl App {
             AppEvent::NewTab => self.new_tab(true),
             AppEvent::ColorScheme(light) => self.set_color_scheme(light),
             AppEvent::InputClosed => {
-                self.sync_sessions();
-                for tab in &mut self.tabs {
-                    tab.kill();
-                }
-                self.store.touch();
+                self.quit_keeping_tabs();
                 std::process::exit(0);
             },
         }
