@@ -491,19 +491,52 @@ fn mix(fg: RgbColor, bg: RgbColor, alpha: f64) -> RgbColor {
     RgbColor { r: blend(fg.r, bg.r), g: blend(fg.g, bg.g), b: blend(fg.b, bg.b) }
 }
 
+const BOX_ARMS: &str = "0101 0202 1010 2020 - - - - - - - - \
+0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 \
+1110 1210 2110 1120 2120 2210 1220 2220 1011 1012 2011 1021 2021 2012 1022 2022 \
+0111 0112 0211 0212 0121 0122 0221 0222 1101 1102 1201 1202 2101 2102 2201 2202 \
+1111 1112 1211 1212 2111 1121 2121 2112 2211 1122 1221 2212 1222 2122 2221 2222 \
+0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010";
+
+fn box_arms(n: u32) -> Option<[u8; 4]> {
+    let index = match n {
+        0x2500..=0x254B => n - 0x2500,
+        0x2574..=0x257F => n - 0x2574 + 76,
+        _ => return None,
+    };
+    let arms = BOX_ARMS.split_whitespace().nth(index as usize)?.as_bytes();
+    (arms.len() == 4).then(|| [arms[0] - b'0', arms[1] - b'0', arms[2] - b'0', arms[3] - b'0'])
+}
+
+fn box_lines([up, right, down, left]: [f64; 4], cw: f64, ch: f64) -> Vec<[f64; 4]> {
+    let across_x = up.max(down) / cw / 2.0;
+    let across_y = left.max(right) / ch / 2.0;
+    let mut parts = Vec::new();
+    if left > 0.0 {
+        parts.push([0.0, 0.5 - left / ch / 2.0, 0.5 + across_x, 0.5 + left / ch / 2.0]);
+    }
+    if right > 0.0 {
+        parts.push([0.5 - across_x, 0.5 - right / ch / 2.0, 1.0, 0.5 + right / ch / 2.0]);
+    }
+    if up > 0.0 {
+        parts.push([0.5 - up / cw / 2.0, 0.0, 0.5 + up / cw / 2.0, 0.5 + across_y]);
+    }
+    if down > 0.0 {
+        parts.push([0.5 - down / cw / 2.0, 0.5 - across_y, 0.5 + down / cw / 2.0, 1.0]);
+    }
+    parts
+}
+
 fn block_shape(c: char, cw: f64, ch: f64) -> Option<(Vec<[f64; 4]>, f64)> {
     let eighth = |n: u32| n as f64 / 8.0;
     let thin = (ch / 16.0).round().max(1.0);
-    let horizontal = |t: f64| vec![[0.0, 0.5 - t / ch / 2.0, 1.0, 0.5 + t / ch / 2.0]];
-    let vertical = |t: f64| vec![[0.5 - t / cw / 2.0, 0.0, 0.5 + t / cw / 2.0, 1.0]];
     let full = [0.0, 0.0, 1.0, 1.0];
     let quadrants = [[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 1.0, 0.5], [0.0, 0.5, 0.5, 1.0], [0.5, 0.5, 1.0, 1.0]];
     let n = c as u32;
+    if let Some(arms) = box_arms(n) {
+        return Some((box_lines(arms.map(|w| w as f64 * thin), cw, ch), 1.0));
+    }
     Some(match n {
-        0x2500 => (horizontal(thin), 1.0),
-        0x2501 => (horizontal(2.0 * thin), 1.0),
-        0x2502 => (vertical(thin), 1.0),
-        0x2503 => (vertical(2.0 * thin), 1.0),
         0x2580 => (vec![[0.0, 0.0, 1.0, 0.5]], 1.0),
         0x2581..=0x2588 => (vec![[0.0, 1.0 - eighth(n - 0x2580), 1.0, 1.0]], 1.0),
         0x2589..=0x258F => (vec![[0.0, 0.0, eighth(0x2590 - n), 1.0]], 1.0),
@@ -570,5 +603,25 @@ pub fn add_user_paths() {
     }
     if let Ok(joined) = std::env::join_paths(paths) {
         unsafe { std::env::set_var("PATH", joined) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::box_arms;
+
+    #[test]
+    fn box_arms_match_their_characters() {
+        let arm = |c: char| box_arms(c as u32);
+        assert_eq!(arm('─'), Some([0, 1, 0, 1]));
+        assert_eq!(arm('┌'), Some([0, 1, 1, 0]));
+        assert_eq!(arm('┤'), Some([1, 0, 1, 1]));
+        assert_eq!(arm('┴'), Some([1, 1, 0, 1]));
+        assert_eq!(arm('┼'), Some([1, 1, 1, 1]));
+        assert_eq!(arm('┩'), Some([2, 0, 1, 2]));
+        assert_eq!(arm('╋'), Some([2, 2, 2, 2]));
+        assert_eq!(arm('╿'), Some([2, 0, 1, 0]));
+        assert_eq!(arm('┄'), None);
+        assert_eq!(arm('╭'), None);
     }
 }
