@@ -45,6 +45,8 @@ struct Win {
     window: adw::ApplicationWindow,
     tabs: adw::TabView,
     bar: adw::TabBar,
+    recent: Rc<RefCell<Vec<adw::TabPage>>>,
+    cycling: Rc<Cell<Option<usize>>>,
 }
 
 struct App {
@@ -56,6 +58,14 @@ struct App {
     next_id: Cell<u64>,
     tx: Sender<AppEvent>,
     light: Cell<bool>,
+}
+
+fn touch_recent(win: &Win) {
+    if let Some(page) = win.tabs.selected_page() {
+        let mut recent = win.recent.borrow_mut();
+        recent.retain(|p| *p != page);
+        recent.insert(0, page);
+    }
 }
 
 fn pages(tabs: &adw::TabView) -> Vec<(adw::TabPage, View)> {
@@ -196,6 +206,31 @@ impl App {
         let count = win.tabs.n_pages();
         if count > 0 {
             win.tabs.set_selected_page(&win.tabs.nth_page(index.rem_euclid(count)));
+        }
+    }
+
+    fn cycle(&self, win: &Win, by: isize) {
+        let open: Vec<adw::TabPage> = pages(&win.tabs).into_iter().map(|(page, _)| page).collect();
+        let mut recent = win.recent.borrow_mut();
+        recent.retain(|page| open.contains(page));
+        for page in open {
+            if !recent.contains(&page) {
+                recent.push(page);
+            }
+        }
+        if recent.len() < 2 {
+            return;
+        }
+        let position = (win.cycling.get().unwrap_or(0) as isize + by).rem_euclid(recent.len() as isize) as usize;
+        win.cycling.set(Some(position));
+        let page = recent[position].clone();
+        drop(recent);
+        win.tabs.set_selected_page(&page);
+    }
+
+    fn end_cycle(&self, win: &Win) {
+        if win.cycling.take().is_some() {
+            touch_recent(win);
         }
     }
 
@@ -349,9 +384,10 @@ impl App {
                     view.paste(&win.window.clipboard());
                 }
             },
-            K::Page_Down | K::Tab if ctrl => self.step(win, 1),
+            K::Tab if ctrl => self.cycle(win, 1),
+            K::ISO_Left_Tab | K::Tab if ctrl_shift => self.cycle(win, -1),
+            K::Page_Down if ctrl => self.step(win, 1),
             K::Page_Up if ctrl => self.step(win, -1),
-            K::ISO_Left_Tab | K::Tab if ctrl_shift => self.step(win, -1),
             K::_9 if ctrl => self.select(win, -1),
             _ if ctrl && (K::_1.into_glib()..=K::_8.into_glib()).contains(&key.into_glib()) => {
                 self.select(win, (key.into_glib() - K::_1.into_glib()) as i32)
@@ -413,12 +449,15 @@ impl App {
             .title(NEW_TAB_TITLE)
             .content(&toolbar)
             .build();
-        let win = Win { window: window.clone(), tabs: tabs.clone(), bar };
+        let win = Win { window: window.clone(), tabs: tabs.clone(), bar, recent: Rc::default(), cycling: Rc::default() };
         self.wins.borrow_mut().push(win.clone());
 
         let weak = Rc::downgrade(self);
         let w = win.clone();
         tabs.connect_selected_page_notify(move |_| {
+            if w.cycling.get().is_none() {
+                touch_recent(&w);
+            }
             if let Some(app) = weak.upgrade() {
                 app.activate(&w);
             }
@@ -489,6 +528,13 @@ impl App {
         shortcuts.connect_key_pressed(move |_, keyval, _, state| match weak.upgrade() {
             Some(app) if app.shortcut(&w, keyval, state) => glib::Propagation::Stop,
             _ => glib::Propagation::Proceed,
+        });
+        let weak = Rc::downgrade(self);
+        let w = win.clone();
+        shortcuts.connect_key_released(move |_, keyval, _, _| {
+            if let (Some(app), gdk::Key::Control_L | gdk::Key::Control_R) = (weak.upgrade(), keyval) {
+                app.end_cycle(&w);
+            }
         });
         window.add_controller(shortcuts);
         win
