@@ -32,6 +32,16 @@ mod imp {
     impl ObjectImpl for View {}
 
     impl WidgetImpl for View {
+        fn realize(&self) {
+            self.parent_realize();
+            self.im.set_client_widget(Some(&*self.obj()));
+        }
+
+        fn unrealize(&self) {
+            self.im.set_client_widget(gtk::Widget::NONE);
+            self.parent_unrealize();
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             self.obj().draw(snapshot);
         }
@@ -219,7 +229,6 @@ impl View {
         focus.connect_enter(move |_| {
             if let Some(view) = view.upgrade() {
                 view.surface().focus(true);
-                view.imp().im.set_client_widget(Some(&view));
                 view.imp().im.focus_in();
                 view.queue_draw();
             }
@@ -229,7 +238,6 @@ impl View {
             if let Some(view) = view.upgrade() {
                 view.surface().focus(false);
                 view.imp().im.focus_out();
-                view.imp().im.set_client_widget(gtk::Widget::NONE);
                 view.queue_draw();
             }
         });
