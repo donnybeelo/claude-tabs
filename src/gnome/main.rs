@@ -23,16 +23,16 @@ tabbar tabbox.single-tab tab:hover { background-color: color-mix(in srgb, curren
 tabbar tabbox.single-tab tab:active { background-color: color-mix(in srgb, currentColor 19%, transparent); }
 tabbar tab { transition: background-color 150ms ease-in-out, background-image 900ms ease-out; }
 tabbar tab.claude-busy {
-    background-image: linear-gradient(90deg, transparent, color-mix(in srgb, currentColor 20%, transparent) 70%, color-mix(in srgb, currentColor 32%, transparent) 88%, transparent);
+    background-image: linear-gradient(90deg, transparent, color-mix(in srgb, currentColor 20%, transparent) 70%, color-mix(in srgb, currentColor 32%, transparent) 88%, transparent), linear-gradient(90deg, transparent, color-mix(in srgb, currentColor 20%, transparent) 70%, color-mix(in srgb, currentColor 32%, transparent) 88%, transparent);
     background-size: 45% 100%;
     background-repeat: no-repeat;
-    animation: claude-sweep 2.8s linear infinite;
+    animation: claude-sweep 2.03s linear infinite;
 }
 tabbar tab.claude-done {
     background-image: linear-gradient(90deg, color-mix(in srgb, #d97757 55%, transparent), transparent 140px);
     animation: claude-flash 1.2s ease-out;
 }
-@keyframes claude-sweep { from { background-position: -82% 0; } to { background-position: 182% 0; } }
+@keyframes claude-sweep { from { background-position: -81.82% 0, 109.82% 0; } to { background-position: 109.82% 0, 301.45% 0; } }
 @keyframes claude-flash {
     0% { background-color: transparent; }
     10% { background-color: color-mix(in srgb, #d97757 70%, transparent); }
