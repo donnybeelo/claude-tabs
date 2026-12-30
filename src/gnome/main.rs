@@ -209,6 +209,15 @@ impl App {
         }
     }
 
+    fn close_window(&self, win: &Win) {
+        if self.wins.borrow().len() == 1 {
+            self.exit();
+        }
+        for (page, _) in pages(&win.tabs) {
+            win.tabs.close_page(&page);
+        }
+    }
+
     fn cycle(&self, win: &Win, by: isize) {
         let open: Vec<adw::TabPage> = pages(&win.tabs).into_iter().map(|(page, _)| page).collect();
         let mut recent = win.recent.borrow_mut();
@@ -510,14 +519,31 @@ impl App {
         });
         let weak = Rc::downgrade(self);
         let w = win.clone();
-        window.connect_close_request(move |_| {
+        window.connect_close_request(move |window| {
             let Some(app) = weak.upgrade() else { return glib::Propagation::Proceed };
-            if app.wins.borrow().len() == 1 {
-                app.exit();
+            let working = pages(&w.tabs).iter().filter(|(_, view)| view.tab().is_working()).count();
+            if working == 0 {
+                app.close_window(&w);
+                return glib::Propagation::Stop;
             }
-            for (page, _) in pages(&w.tabs) {
-                w.tabs.close_page(&page);
-            }
+            let body = if working == 1 {
+                "A tab still has something running. Closing the window will stop it.".to_string()
+            } else {
+                format!("{working} tabs still have something running. Closing the window will stop them.")
+            };
+            let dialog = adw::MessageDialog::new(Some(window), Some("Close this window?"), Some(&body));
+            dialog.add_responses(&[("cancel", "_Cancel"), ("close", "_Close")]);
+            dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+            dialog.set_default_response(Some("cancel"));
+            dialog.set_close_response("cancel");
+            let weak = Rc::downgrade(&app);
+            let w = w.clone();
+            dialog.connect_response(None, move |_, response| {
+                if let (Some(app), "close") = (weak.upgrade(), response) {
+                    app.close_window(&w);
+                }
+            });
+            dialog.present();
             glib::Propagation::Stop
         });
 

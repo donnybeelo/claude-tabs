@@ -213,6 +213,12 @@ impl Tab {
         }
     }
 
+    /// Reports whether Claude is working or still has shell commands running
+    pub fn is_working(&mut self) -> bool {
+        self.sync_session();
+        self.busy || self.running.as_ref().is_some_and(|running| has_shell(running.pid))
+    }
+
     /// Picks up conversation changes made inside Claude, such as /resume or /clear
     pub fn sync_session(&mut self) -> bool {
         let Some(running) = &self.running else {
@@ -237,4 +243,32 @@ impl Tab {
         self.cwd = cwd;
         true
     }
+}
+
+fn has_shell(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,args="]).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let processes: Vec<(u32, u32, &str)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?, line))
+        })
+        .collect();
+    let mut family = vec![pid];
+    let mut next = 0;
+    while let Some(&parent) = family.get(next) {
+        for &(child, ppid, line) in &processes {
+            if ppid == parent {
+                if line.contains("/.claude/shell-snapshots/") {
+                    return true;
+                }
+                family.push(child);
+            }
+        }
+        next += 1;
+    }
+    false
 }
