@@ -19,6 +19,7 @@ mod imp {
         pub surface: RefCell<Option<Surface>>,
         pub font: RefCell<Option<pango::FontDescription>>,
         pub textures: RefCell<HashMap<u32, (u64, gdk::MemoryTexture)>>,
+        pub im: gtk::IMMulticontext,
     }
 
     #[glib::object_subclass]
@@ -204,11 +205,22 @@ impl View {
         });
         self.add_controller(keys);
 
+        let im = &self.imp().im;
+        im.set_use_preedit(false);
+        let view = self.downgrade();
+        im.connect_commit(move |_, text| {
+            if let Some(view) = view.upgrade() {
+                view.write(text.as_bytes().to_vec());
+            }
+        });
+
         let focus = gtk::EventControllerFocus::new();
         let view = self.downgrade();
         focus.connect_enter(move |_| {
             if let Some(view) = view.upgrade() {
                 view.surface().focus(true);
+                view.imp().im.set_client_widget(Some(&view));
+                view.imp().im.focus_in();
                 view.queue_draw();
             }
         });
@@ -216,6 +228,8 @@ impl View {
         focus.connect_leave(move |_| {
             if let Some(view) = view.upgrade() {
                 view.surface().focus(false);
+                view.imp().im.focus_out();
+                view.imp().im.set_client_widget(gtk::Widget::NONE);
                 view.queue_draw();
             }
         });
@@ -367,6 +381,10 @@ impl View {
             snapshot.append_color(&rgba(*color, 1.0), &rect(*r));
         }
         if let Some(cursor) = &frame.cursor {
+            if let Some(r) = cursor.rects.first().filter(|_| self.has_focus()) {
+                let height = self.surface().cell.1;
+                self.imp().im.set_cursor_location(&gdk::Rectangle::new(r.x as i32, r.y as i32, r.w as i32, height as i32));
+            }
             for r in &cursor.rects {
                 snapshot.append_color(&rgba(cursor.color, 1.0), &rect(*r));
             }
