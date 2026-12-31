@@ -79,6 +79,17 @@ fn selected(tabs: &adw::TabView) -> Option<View> {
     tabs.selected_page().and_then(|page| page.child().downcast::<View>().ok())
 }
 
+fn tab_at(bar: &adw::TabBar, x: f64, y: f64) -> Option<gtk::Widget> {
+    let mut widget = bar.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(w) = widget {
+        if w.css_name() == "tab" {
+            return Some(w);
+        }
+        widget = w.parent();
+    }
+    None
+}
+
 impl App {
     fn wins(&self) -> Vec<Win> {
         self.wins.borrow().clone()
@@ -434,12 +445,17 @@ impl App {
         let move_window = gtk::GestureDrag::new();
         move_window.set_propagation_phase(gtk::PropagationPhase::Capture);
         let single = tabs.clone();
+        let weak = Rc::downgrade(self);
+        let tab_bar = bar.clone();
         move_window.connect_drag_update(move |gesture, dx, dy| {
             let bar = gesture.widget().expect("gesture is attached");
             if single.n_pages() != 1 || dx.hypot(dy) < 8.0 {
                 return;
             }
             let (Some(native), Some((x, y)), Some(device)) = (bar.native(), gesture.start_point(), gesture.device()) else { return };
+            if weak.upgrade().is_some_and(|app| app.wins.borrow().len() > 1) && tab_at(&tab_bar, x, y).is_some() {
+                return;
+            }
             let Some(point) = bar.compute_point(&native, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
             let (ox, oy) = native.surface_transform();
             if let Some(toplevel) = native.surface().and_downcast::<gdk::Toplevel>() {
@@ -449,6 +465,31 @@ impl App {
             gesture.reset();
         });
         bar.add_controller(move_window);
+        let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let weak = Rc::downgrade(self);
+        let (source, tab_bar) = (tabs.clone(), bar.clone());
+        drag.connect_prepare(move |drag, x, y| {
+            let app = weak.upgrade()?;
+            if source.n_pages() != 1 || app.wins.borrow().len() < 2 {
+                return None;
+            }
+            let tab = tab_at(&tab_bar, x, y)?;
+            drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&tab))), 0, 0);
+            Some(gdk::ContentProvider::for_value(&selected(&source)?.to_value()))
+        });
+        bar.add_controller(drag);
+        let drop = gtk::DropTarget::new(View::static_type(), gdk::DragAction::MOVE);
+        let weak = Rc::downgrade(self);
+        let target = tabs.clone();
+        drop.connect_drop(move |_, value, _, _| {
+            let (Some(app), Ok(view)) = (weak.upgrade(), value.get::<View>()) else { return false };
+            let found = app.views().into_iter().find(|(_, _, v)| *v == view);
+            let Some((from, page, _)) = found.filter(|(from, _, _)| from.tabs != target) else { return false };
+            from.tabs.transfer_page(&page, &target, target.n_pages());
+            target.set_selected_page(&page);
+            true
+        });
+        header.add_controller(drop);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&tabs));
