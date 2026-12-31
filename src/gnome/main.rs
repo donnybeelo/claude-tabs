@@ -419,6 +419,7 @@ impl App {
         header.set_title_widget(Some(&row));
         let new_tab = gtk::Button::from_icon_name("tab-new-symbolic");
         new_tab.set_tooltip_text(Some("New Tab"));
+        new_tab.set_valign(gtk::Align::Center);
         let logo = gtk::DrawingArea::builder().content_width(22).content_height(22).valign(gtk::Align::Center).build();
         logo.set_draw_func(|_, cr, width, _| draw_logo(cr, width as f64));
         logo.set_margin_start(6);
