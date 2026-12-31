@@ -42,6 +42,7 @@ case "$target" in
         icons="$HOME/.local/share/icons/hicolor/scalable/apps"
         mkdir -p "$apps" "$icons"
         download "https://raw.githubusercontent.com/donnybeelo/claude-tabs/main/src/gnome/claude.svg" "$icons/io.github.donnybeelo.ClaudeTabs.svg"
+        touch "$HOME/.local/share/icons/hicolor"
         cat > "$apps/io.github.donnybeelo.ClaudeTabs.desktop" <<EOF
 [Desktop Entry]
 Type=Application
