@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
-use strip::{tab_widgets, Strip};
+use strip::{close_button, tab_widgets, Strip};
 use view::View;
 
 const APP_ID: &str = "io.github.donnybeelo.ClaudeTabs";
@@ -25,7 +25,10 @@ const CSS: &str = "
 tabbar tabbox.single-tab tab { background-color: color-mix(in srgb, currentColor 10%, transparent); }
 tabbar tabbox.single-tab tab:hover { background-color: color-mix(in srgb, currentColor 13%, transparent); }
 tabbar tabbox.single-tab tab:active { background-color: color-mix(in srgb, currentColor 19%, transparent); }
+headerbar tabbar .box { padding: 0; }
+headerbar tabbar tabbox { padding-top: 0; padding-bottom: 0; }
 tabbar tab { transition: background-color 150ms ease-in-out, background-image 900ms ease-out; }
+tabbar tab.claude-settling { transition: none; }
 tabbar tab.claude-busy {
     background-image: linear-gradient(90deg, transparent, color-mix(in srgb, currentColor 20%, transparent) 70%, color-mix(in srgb, currentColor 32%, transparent) 88%, transparent), linear-gradient(90deg, transparent, color-mix(in srgb, currentColor 20%, transparent) 70%, color-mix(in srgb, currentColor 32%, transparent) 88%, transparent);
     background-size: 45% 100%;
@@ -50,7 +53,7 @@ tabbar tab.claude-done {
 .island-tools button { min-width: 24px; min-height: 24px; padding: 0; }
 .drag-chip { padding: 6px 14px; border-radius: 99px; background-color: var(--popover-bg-color); color: var(--popover-fg-color); }
 tabbar tabbox tab.claude-split, tabbar tabbox tab.claude-split:hover, tabbar tabbox tab.claude-split:active, tabbar tabbox tab.claude-split:selected { background-color: transparent; }
-tabbar tab.claude-split .tab-title { opacity: 0; }
+tabbar tab.claude-split .tab-title, tabbar tab.claude-split .tab-close-button, tabbar tab.claude-split indicator { opacity: 0; }
 .split-preview { margin: 6px; border-radius: 9px; background-color: color-mix(in srgb, #d97757 30%, transparent); }
 ";
 
@@ -67,6 +70,7 @@ struct Win {
 struct App {
     me: Weak<App>,
     absorbed: RefCell<Option<View>>,
+    dragging: RefCell<Option<View>>,
     application: adw::Application,
     wins: RefCell<Vec<Win>>,
     store: Store,
@@ -220,18 +224,67 @@ impl App {
         island.add_controller(click);
         let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
         let target = view.downgrade();
-        drag.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&target.upgrade()?.to_value())));
-        let target = view.downgrade();
-        drag.connect_drag_begin(move |_, drag| {
-            if let Some(view) = target.upgrade() {
-                show_drag_chip(drag, &view.tab().title);
-            }
-        });
+        self.drag_panes(&drag, move |_, _| target.upgrade());
         island.add_controller(drag);
 
         let pane = gtk::Overlay::builder().css_classes(["pane"]).child(&view).width_request(160).height_request(100).build();
         pane.add_overlay(island);
         pane
+    }
+
+    /// Lets a drag pull a single pane out of its split tab
+    fn drag_panes(&self, drag: &gtk::DragSource, find: impl Fn(f64, f64) -> Option<View> + 'static) {
+        let weak = self.me.clone();
+        drag.connect_prepare(move |_, x, y| {
+            let view = find(x, y)?;
+            weak.upgrade()?.dragging.replace(Some(view.clone()));
+            let mut contents = vec![gdk::ContentProvider::for_value(&view.to_value())];
+            if view.display().backend().is_wayland() {
+                contents.push(gdk::ContentProvider::for_bytes("application/x-rootwindow-drop", &glib::Bytes::from_static(b"")));
+            }
+            Some(gdk::ContentProvider::new_union(&contents))
+        });
+        let weak = self.me.clone();
+        drag.connect_drag_begin(move |_, drag| {
+            let Some(app) = weak.upgrade() else { return };
+            let Some(view) = app.dragging.borrow().clone() else { return };
+            show_drag_chip(drag, &view.tab().title);
+            glib::idle_add_local_once(move || {
+                if app.dragging.borrow().as_ref() == Some(&view) {
+                    if let Some((win, page, _)) = app.views().into_iter().find(|(_, _, v)| *v == view) {
+                        win.strip.lift(&page, &view);
+                    }
+                    app.refresh();
+                }
+            });
+        });
+        let weak = self.me.clone();
+        drag.connect_drag_cancel(move |_, _, reason| {
+            if reason == gdk::DragCancelReason::NoTarget {
+                return true;
+            }
+            let Some(app) = weak.upgrade() else { return false };
+            if let Some(view) = app.dragging.take() {
+                if let Some((win, _, _)) = app.views().into_iter().find(|(_, _, v)| *v == view) {
+                    win.strip.put_back(&view);
+                }
+                view.mark_focused();
+                app.show(&view);
+            }
+            false
+        });
+        let weak = self.me.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            let Some(app) = weak.upgrade() else { return };
+            for win in app.wins() {
+                win.strip.set_preview(None);
+            }
+            if let Some(view) = app.dragging.take() {
+                let win = app.make_window();
+                app.unsplit(&view, &win.tabs, None);
+                win.window.present();
+            }
+        });
     }
 
     /// Wraps a window's tabs so that tabs and panes can be dropped on their edges
@@ -274,10 +327,12 @@ impl App {
 
     fn split(&self, dragged: &glib::Value, target: &View, side: Side) -> bool {
         let mut emptied = None;
+        let space = if side.is_vertical() { target.height() } else { target.width() };
         let content = if let Ok(view) = dragged.get::<View>() {
             if view == *target {
                 return false;
             }
+            self.dragging.take();
             split::take(&view)
         } else {
             let page = dragged.get::<adw::TabPage>().ok();
@@ -297,7 +352,12 @@ impl App {
         };
         let Some(content) = content else { return false };
         let moved = split::active(&content);
-        split::split(target, &content, side);
+        split::split(target, &content, side, space);
+        if let Some((win, _, _)) = self.views().into_iter().find(|(_, _, view)| view == target) {
+            for view in split::views(&content) {
+                win.strip.start_opening(&view);
+            }
+        }
         if let Some(view) = moved {
             view.mark_focused();
         }
@@ -308,9 +368,9 @@ impl App {
         true
     }
 
-    fn unsplit(&self, view: &View, target: &adw::TabView) -> bool {
+    fn unsplit(&self, view: &View, target: &adw::TabView, position: Option<usize>) -> bool {
         let Some(pane) = split::take(view) else { return false };
-        add_page(target, &pane, None);
+        add_page(target, &pane, position);
         view.mark_focused();
         self.show(view);
         true
@@ -320,7 +380,11 @@ impl App {
     fn show(&self, view: &View) {
         self.refresh();
         let Some((win, page, _)) = self.views().into_iter().find(|(_, _, v)| v == view) else { return };
+        let active = split::active(&page.child());
         win.tabs.set_selected_page(&page);
+        if let Some(active) = active {
+            active.mark_focused();
+        }
         touch_recent(&win);
         self.activate(&win);
     }
@@ -339,7 +403,7 @@ impl App {
         for win in self.wins() {
             for page in tab_pages(&win.tabs) {
                 let child = page.child();
-                let views = split::views(&child);
+                let views = win.strip.shown(&page);
                 for view in &views {
                     view.island().set_visible(views.len() > 1);
                 }
@@ -366,6 +430,7 @@ impl App {
         let Some(view) = split::active(&page.child()) else { return };
         for view in split::views(&page.child()) {
             view.start(&self.tx, self.light.get());
+            view.mark_seen();
         }
         page.set_needs_attention(false);
         self.style_tabs();
@@ -376,11 +441,12 @@ impl App {
 
     fn save(&self) {
         let views = self.views();
+        self.follow_sessions();
         let tabs = views
             .iter()
             .map(|(_, _, view)| {
                 let tab = view.tab();
-                SavedTab { session: tab.session.clone(), cwd: tab.cwd.clone(), title: tab.title.clone() }
+                SavedTab { session: tab.session.clone(), cwd: tab.cwd.clone(), title: tab.title.clone(), place: None }
             })
             .collect();
         let current = self.current();
@@ -414,6 +480,7 @@ impl App {
             return;
         }
         self.retire(view, self.page_index(&page) + 1);
+        win.strip.start_closing(&page, view);
         split::take(view);
         self.refresh();
         self.save();
@@ -426,14 +493,32 @@ impl App {
         self.wins().iter().flat_map(|win| tab_pages(&win.tabs)).position(|p| p == *page).unwrap_or(0)
     }
 
+    /// Keeps closed panes pointing at neighbours whose sessions have changed
+    fn follow_sessions(&self) {
+        for (_, _, view) in self.views() {
+            let current = view.tab().session.clone();
+            let previous = view.replace_known_session(&current);
+            if previous == current {
+                continue;
+            }
+            for place in self.closed.borrow_mut().iter_mut().filter_map(|(_, closed)| closed.place.as_mut()) {
+                for neighbour in place.neighbours.iter_mut().filter(|neighbour| **neighbour == previous) {
+                    neighbour.clone_from(&current);
+                }
+            }
+        }
+    }
+
     /// Ends a terminal's Claude and remembers it for reopening
     fn retire(&self, view: &View, index: usize) {
+        view.tab().sync_session();
+        self.follow_sessions();
+        let place = split::place(view);
         let (saved, child) = {
             let mut tab = view.tab();
-            tab.sync_session();
             tab.kill();
             let child = tab.running.take().map(|running| running.child);
-            (SavedTab { session: tab.session.clone(), cwd: tab.cwd.clone(), title: tab.title.clone() }, child)
+            (SavedTab { session: tab.session.clone(), cwd: tab.cwd.clone(), title: tab.title.clone(), place }, child)
         };
         let session = saved.session.clone();
         self.cleanups.borrow_mut().push(std::thread::spawn(move || {
@@ -469,7 +554,23 @@ impl App {
     }
 
     fn restore_tab(&self, win: &Win) {
+        self.follow_sessions();
         let Some((index, tab)) = self.closed.borrow_mut().pop() else { return };
+        if let Some(place) = &tab.place {
+            let open: Vec<View> = self.views().into_iter().map(|(_, _, view)| view).collect();
+            if let Some(neighbour) = split::find_neighbour(&open, &place.neighbours) {
+                let pane = self.make_pane(tab.session, tab.cwd, tab.title);
+                split::insert(&neighbour, pane.upcast_ref(), place);
+                let Some(view) = split::views(pane.upcast_ref()).pop() else { return };
+                if let Some((win, _, _)) = self.views().into_iter().find(|(_, _, v)| *v == view) {
+                    win.strip.start_opening(&view);
+                    win.window.present();
+                }
+                view.mark_focused();
+                self.show(&view);
+                return;
+            }
+        }
         let before: usize = {
             let wins = self.wins();
             wins.iter().take_while(|w| w.tabs != win.tabs).map(|w| w.tabs.n_pages() as usize).sum()
@@ -531,7 +632,15 @@ impl App {
             changed |= tab.sync_session();
             let busy = tab.busy;
             let foreground = page.is_selected() && win.window.is_active();
-            if tab.fx.set_busy(busy, foreground, Instant::now()) && !busy && !foreground {
+            if !tab.fx.set_busy(busy, foreground, Instant::now()) {
+                continue;
+            }
+            if busy {
+                view.mark_busy();
+                continue;
+            }
+            view.mark_idle(!foreground);
+            if !foreground {
                 page.set_needs_attention(true);
             }
         }
@@ -542,10 +651,20 @@ impl App {
     }
 
     fn style_tabs(&self) {
-        for (widget, page) in self.wins().iter().flat_map(|win| tab_widgets(&win.bar)) {
-            let split = split::views(&page.child()).len() > 1;
-            let busy = split::views(&page.child()).iter().any(|view| view.tab().busy);
-            for (class, on) in [("claude-busy", busy), ("claude-done", page.needs_attention()), ("claude-split", split)] {
+        let wins = self.wins();
+        let shown = |win: &Win| tab_widgets(&win.bar).into_iter().map(|(widget, page)| (widget, win.strip.shown(&page), win.strip.is_closing(&page), page)).collect::<Vec<_>>();
+        for (widget, views, closing, page) in wins.iter().flat_map(shown) {
+            let split = views.len() > 1 || closing;
+            if split != widget.has_css_class("claude-split") {
+                widget.add_css_class("claude-settling");
+                let widget = widget.clone();
+                glib::timeout_add_local_once(Duration::from_millis(50), move || widget.remove_css_class("claude-settling"));
+            }
+            let busy = views.iter().any(|view| view.tab().busy);
+            if let Some(close) = close_button(&widget) {
+                close.set_can_target(!split);
+            }
+            for (class, on) in [("claude-busy", busy && !split), ("claude-done", page.needs_attention() && !split), ("claude-split", split)] {
                 if on != widget.has_css_class(class) {
                     if on {
                         widget.add_css_class(class);
@@ -554,6 +673,9 @@ impl App {
                     }
                 }
             }
+        }
+        for win in wins {
+            win.strip.animate();
         }
     }
 
@@ -692,6 +814,12 @@ impl App {
             controls.bind_property("empty", controls, "visible").invert_boolean().sync_create().build();
         }
         let strip = Strip::new(&bar);
+        let weak = Rc::downgrade(self);
+        strip.connect_settled(move || {
+            if let Some(app) = weak.upgrade() {
+                app.style_tabs();
+            }
+        });
         for widget in [start_controls.upcast_ref::<gtk::Widget>(), logo.upcast_ref(), strip.upcast_ref(), new_tab.upcast_ref(), end_controls.upcast_ref()] {
             row.append(widget);
         }
@@ -706,7 +834,8 @@ impl App {
                 return;
             }
             let (Some(native), Some((x, y)), Some(device)) = (bar.native(), gesture.start_point(), gesture.device()) else { return };
-            if weak.upgrade().is_some_and(|app| app.wins.borrow().len() > 1) && tab_at(&tab_bar, x, y).is_some() {
+            let several = weak.upgrade().is_some_and(|app| app.wins.borrow().len() > 1);
+            if tab_at(&tab_bar, x, y).is_some_and(|tab| several || tab.has_css_class("claude-split")) {
                 return;
             }
             let Some(point) = bar.compute_point(&native, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
@@ -726,23 +855,29 @@ impl App {
             if source.n_pages() != 1 || app.wins.borrow().len() < 2 {
                 return None;
             }
-            let tab = tab_at(&tab_bar, x, y)?;
-            if !tab.has_css_class("claude-split") {
-                drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&tab))), 0, 0);
-            }
+            let tab = tab_at(&tab_bar, x, y).filter(|tab| !tab.has_css_class("claude-split"))?;
+            drag.set_icon(Some(&gtk::WidgetPaintable::new(Some(&tab))), 0, 0);
             Some(gdk::ContentProvider::for_value(&source.selected_page()?.child().downcast::<adw::Bin>().ok()?.to_value()))
         });
-        let source = tabs.clone();
-        drag.connect_drag_begin(move |_, drag| {
-            if let Some(page) = source.selected_page().filter(|page| split::views(&page.child()).len() > 1) {
-                show_drag_chip(drag, &page.title());
-            }
-        });
         bar.add_controller(drag);
+        let drag = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let segments = strip.downgrade();
+        self.drag_panes(&drag, move |x, y| segments.upgrade()?.view_at(x, y).filter(|view| view.root().is_some()));
         let click = gtk::GestureClick::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+        click.group_with(&drag);
+        strip.add_controller(drag);
+        let pressed: Rc<RefCell<Option<View>>> = Rc::default();
+        let closing = pressed.clone();
         let weak = Rc::downgrade(self);
         click.connect_pressed(move |click, _, x, y| {
-            let Some(view) = click.widget().and_downcast::<Strip>().and_then(|strip| strip.view_at(x, y)) else { return };
+            let Some(strip) = click.widget().and_downcast::<Strip>() else { return };
+            closing.replace(strip.close_at(x, y));
+            if closing.borrow().is_some() {
+                click.set_state(gtk::EventSequenceState::Claimed);
+                return;
+            }
+            let Some(view) = strip.view_at(x, y) else { return };
+            click.set_state(gtk::EventSequenceState::Claimed);
             view.mark_focused();
             let weak = weak.clone();
             glib::idle_add_local_once(move || {
@@ -751,15 +886,72 @@ impl App {
                 }
             });
         });
+        let weak = Rc::downgrade(self);
+        click.connect_released(move |click, _, x, y| {
+            let pressed = pressed.take();
+            let released = click.widget().and_downcast::<Strip>().and_then(|strip| strip.close_at(x, y));
+            if let (Some(app), Some(view)) = (weak.upgrade(), pressed.filter(|view| released.as_ref() == Some(view))) {
+                app.close_pane(&view);
+            }
+        });
         strip.add_controller(click);
+        let middle = gtk::GestureClick::builder().button(gdk::BUTTON_MIDDLE).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let pressed: Rc<RefCell<Option<View>>> = Rc::default();
+        let closing = pressed.clone();
+        middle.connect_pressed(move |middle, _, x, y| {
+            closing.replace(middle.widget().and_downcast::<Strip>().and_then(|strip| strip.view_at(x, y)));
+            if closing.borrow().is_some() {
+                middle.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        middle.connect_released(move |middle, _, x, y| {
+            let pressed = pressed.take();
+            let released = middle.widget().and_downcast::<Strip>().and_then(|strip| strip.view_at(x, y));
+            if let (Some(app), Some(view)) = (weak.upgrade(), pressed.filter(|view| released.as_ref() == Some(view))) {
+                app.close_pane(&view);
+            }
+        });
+        strip.add_controller(middle);
         let drop = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::MOVE);
         drop.set_types(&[adw::Bin::static_type(), View::static_type()]);
+        drop.set_preload(true);
+        let on_strip = |drop: &gtk::DropTarget, strip: &Strip, x: f64, y: f64| {
+            let point = drop.widget().and_then(|header| header.compute_point(strip, &gtk::graphene::Point::new(x as f32, y as f32)));
+            point.map_or((x, y), |point| (point.x() as f64, point.y() as f64))
+        };
+        let (weak, bar_strip) = (Rc::downgrade(self), strip.clone());
+        drop.connect_motion(move |drop, x, y| {
+            let (x, y) = on_strip(drop, &bar_strip, x, y);
+            let preview = dragged_view(drop).and_then(|view| bar_strip.slot_at(&view, x, y).map(|index| (view, index)));
+            if let Some(app) = weak.upgrade().filter(|_| bar_strip.set_preview(preview)) {
+                app.refresh();
+            }
+            gdk::DragAction::MOVE
+        });
+        let (weak, bar_strip) = (Rc::downgrade(self), strip.clone());
+        drop.connect_leave(move |_| {
+            if let Some(app) = weak.upgrade().filter(|_| bar_strip.set_preview(None)) {
+                app.refresh();
+            }
+        });
         let weak = Rc::downgrade(self);
-        let target = tabs.clone();
-        drop.connect_drop(move |_, value, _, _| {
+        let (target, bar_strip) = (tabs.clone(), strip.clone());
+        drop.connect_drop(move |drop, value, x, y| {
             let Some(app) = weak.upgrade() else { return false };
             if let Ok(view) = value.get::<View>() {
-                return app.unsplit(&view, &target);
+                app.dragging.take();
+                let (x, y) = on_strip(drop, &bar_strip, x, y);
+                let Some(index) = bar_strip.slot_at(&view, x, y) else {
+                    return app.unsplit(&view, &target, Some(bar_strip.position_at(x)));
+                };
+                if let Some((_, page, _)) = app.views().into_iter().find(|(_, _, v)| *v == view) {
+                    bar_strip.put_back(&view);
+                    split::reorder(&page.child(), &view, index);
+                    view.mark_focused();
+                    app.show(&view);
+                }
+                return true;
             }
             let Ok(bin) = value.get::<adw::Bin>() else { return false };
             let found = app.views().into_iter().find(|(_, page, _)| page.child() == bin);
@@ -826,15 +1018,19 @@ impl App {
             }
         });
         let weak = Rc::downgrade(self);
-        tabs.connect_create_window(move |tabs| {
+        tabs.connect_create_window(move |_| {
             let app = weak.upgrade()?;
             if let Some(target) = app.absorbed.take() {
+                let discarded = adw::TabView::new();
+                let holder = discarded.clone();
                 glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                    app.close_empty_pages();
+                    for page in tab_pages(&holder) {
+                        holder.close_page(&page);
+                    }
                     app.show(&target);
                     glib::ControlFlow::Break
                 });
-                return Some(tabs.clone());
+                return Some(discarded);
             }
             let win = app.make_window();
             win.window.present();
@@ -1012,6 +1208,7 @@ fn build(application: &adw::Application) {
     let app = Rc::new_cyclic(|me| App {
         me: me.clone(),
         absorbed: RefCell::default(),
+        dragging: RefCell::default(),
         application: application.clone(),
         wins: RefCell::new(Vec::new()),
         store,

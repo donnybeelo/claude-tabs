@@ -306,7 +306,7 @@ impl Delegate {
                 .iter()
                 .map(|&i| {
                     let surface = pages[i].view.surface();
-                    SavedTab { session: surface.tab.session.clone(), cwd: surface.tab.cwd.clone(), title: surface.tab.title.clone() }
+                    SavedTab { session: surface.tab.session.clone(), cwd: surface.tab.cwd.clone(), title: surface.tab.title.clone(), place: None }
                 })
                 .collect();
             (tabs, ordered.iter().position(|&i| pages[i].window.isKeyWindow()).unwrap_or(0))
@@ -327,7 +327,7 @@ impl Delegate {
             tab.sync_session();
             tab.kill();
             let child = tab.running.take().map(|running| running.child);
-            (SavedTab { session: tab.session.clone(), cwd: tab.cwd.clone(), title: tab.title.clone() }, child)
+            (SavedTab { session: tab.session.clone(), cwd: tab.cwd.clone(), title: tab.title.clone(), place: None }, child)
         };
         let session = saved.session.clone();
         let cleanup = std::thread::spawn(move || {

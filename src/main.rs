@@ -150,7 +150,7 @@ impl App {
             store::drop_if_boring(&session);
         }));
         self.screen.close_tab(index, tab.title.clone(), std::mem::take(&mut tab.fx));
-        self.closed.push((index, SavedTab { session: tab.session, cwd: tab.cwd, title: tab.title }));
+        self.closed.push((index, SavedTab { session: tab.session, cwd: tab.cwd, title: tab.title, place: None }));
         if self.closed.len() > 50 {
             self.closed.remove(0);
         }
@@ -198,7 +198,7 @@ impl App {
         let tabs = self
             .tabs
             .iter()
-            .map(|t| SavedTab { session: t.session.clone(), cwd: t.cwd.clone(), title: t.title.clone() })
+            .map(|t| SavedTab { session: t.session.clone(), cwd: t.cwd.clone(), title: t.title.clone(), place: None })
             .collect();
         self.store.save(&SavedWindow { tabs, active: self.active, closed: self.closed.clone(), splits: Vec::new() });
     }

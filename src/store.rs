@@ -9,6 +9,17 @@ pub struct SavedTab {
     pub session: String,
     pub cwd: PathBuf,
     pub title: String,
+    #[serde(default)]
+    pub place: Option<Place>,
+}
+
+/// Where a closed pane sat in its split tab
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Place {
+    pub neighbours: Vec<String>,
+    pub vertical: bool,
+    pub first: bool,
+    pub ratio: f64,
 }
 
 /// Panes of a split tab, as positions in `SavedWindow::tabs`

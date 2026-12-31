@@ -22,6 +22,9 @@ mod imp {
         pub im: gtk::IMMulticontext,
         pub island: gtk::Box,
         pub focused_at: Cell<i64>,
+        pub busy_since: Cell<Option<i64>>,
+        pub done_since: Cell<Option<i64>>,
+        pub known_session: RefCell<String>,
     }
 
     #[glib::object_subclass]
@@ -147,6 +150,7 @@ impl View {
         let (_, logical) = layout.extents();
         let scale = pango::SCALE as f64;
         let cell = (logical.width() as f64 / scale, logical.height() as f64 / scale);
+        view.replace_known_session(&tab.session);
         *view.imp().surface.borrow_mut() = Some(Surface::new(tab, cell));
         *view.imp().font.borrow_mut() = Some(font);
         view.setup_input();
@@ -157,12 +161,39 @@ impl View {
         &self.imp().island
     }
 
+    /// Records the session last seen in this terminal, returning the one before
+    pub fn replace_known_session(&self, session: &str) -> String {
+        self.imp().known_session.replace(session.to_string())
+    }
+
     pub fn focused_at(&self) -> i64 {
         self.imp().focused_at.get()
     }
 
     pub fn mark_focused(&self) {
         self.imp().focused_at.set(glib::monotonic_time());
+    }
+
+    pub fn busy_since(&self) -> Option<i64> {
+        self.imp().busy_since.get()
+    }
+
+    pub fn done_since(&self) -> Option<i64> {
+        self.imp().done_since.get()
+    }
+
+    pub fn mark_busy(&self) {
+        self.imp().busy_since.set(Some(glib::monotonic_time()));
+        self.imp().done_since.set(None);
+    }
+
+    pub fn mark_idle(&self, unseen: bool) {
+        self.imp().busy_since.set(None);
+        self.imp().done_since.set(unseen.then(glib::monotonic_time));
+    }
+
+    pub fn mark_seen(&self) {
+        self.imp().done_since.set(None);
     }
 
     fn device_scale(&self) -> f64 {
