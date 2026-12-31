@@ -11,12 +11,30 @@ pub struct SavedTab {
     pub title: String,
 }
 
+/// Panes of a split tab, as positions in `SavedWindow::tabs`
+#[derive(Serialize, Deserialize, Clone)]
+pub enum Layout {
+    Pane(usize),
+    Split { vertical: bool, ratio: f64, start: Box<Layout>, end: Box<Layout> },
+}
+
+impl Layout {
+    pub fn first(&self) -> usize {
+        match self {
+            Layout::Pane(index) => *index,
+            Layout::Split { start, .. } => start.first(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct SavedWindow {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     #[serde(default)]
     pub closed: Vec<(usize, SavedTab)>,
+    #[serde(default)]
+    pub splits: Vec<Layout>,
 }
 
 pub struct Store {

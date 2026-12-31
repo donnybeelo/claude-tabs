@@ -312,7 +312,7 @@ impl Delegate {
             (tabs, ordered.iter().position(|&i| pages[i].window.isKeyWindow()).unwrap_or(0))
         };
         self.state(|state| {
-            let saved = SavedWindow { tabs, active, closed: state.closed.clone() };
+            let saved = SavedWindow { tabs, active, closed: state.closed.clone(), splits: Vec::new() };
             state.store.save(&saved);
         });
     }

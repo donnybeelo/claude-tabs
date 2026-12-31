@@ -200,7 +200,7 @@ impl App {
             .iter()
             .map(|t| SavedTab { session: t.session.clone(), cwd: t.cwd.clone(), title: t.title.clone() })
             .collect();
-        self.store.save(&SavedWindow { tabs, active: self.active, closed: self.closed.clone() });
+        self.store.save(&SavedWindow { tabs, active: self.active, closed: self.closed.clone(), splits: Vec::new() });
     }
 
     fn sync_sessions(&mut self) {

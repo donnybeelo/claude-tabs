@@ -7,7 +7,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gdk, gio, glib, graphene, pango};
 use libghostty_vt::key::{self, Key, Mods};
 use libghostty_vt::mouse::Button;
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
@@ -20,6 +20,8 @@ mod imp {
         pub font: RefCell<Option<pango::FontDescription>>,
         pub textures: RefCell<HashMap<u32, (u64, gdk::MemoryTexture)>>,
         pub im: gtk::IMMulticontext,
+        pub island: gtk::Box,
+        pub focused_at: Cell<i64>,
     }
 
     #[glib::object_subclass]
@@ -149,6 +151,18 @@ impl View {
         *view.imp().font.borrow_mut() = Some(font);
         view.setup_input();
         view
+    }
+
+    pub fn island(&self) -> &gtk::Box {
+        &self.imp().island
+    }
+
+    pub fn focused_at(&self) -> i64 {
+        self.imp().focused_at.get()
+    }
+
+    pub fn mark_focused(&self) {
+        self.imp().focused_at.set(glib::monotonic_time());
     }
 
     fn device_scale(&self) -> f64 {
